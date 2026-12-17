@@ -9,6 +9,9 @@ milliseconds after the keystroke, whatever the length of the document.
 This is a third-party client. It is not part of FlashTeX and not affiliated
 with its authors.
 
+![demo](assets/demo.gif)
+
+
 ## How it works
 
 - `flashtex-mode` starts a FlashTeX engine host (`flashtex-host`) for the
