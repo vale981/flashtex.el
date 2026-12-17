@@ -1,0 +1,971 @@
+;;; flashtex.el --- Live pdfLaTeX preview through a FlashTeX engine host  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Valentin Boettcher
+
+;; Author: Valentin Boettcher
+;; URL: https://github.com/vale981/flashtex.el
+;; Package-Requires: ((emacs "30.1"))
+;; Version: 0.1.0
+;; Keywords: tex
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; License:
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or (at
+;; your option) any later version.
+;;
+;; This program is distributed in the hope that it will be useful, but
+;; WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+;; General Public License for more details.
+;;
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; `flashtex-mode' sends the edits of a LaTeX document to a resident
+;; `flashtex-host' (display-list-v3 protocol), which re-typesets only the
+;; pages an edit touches.  The host's page frames go on to the native viewer
+;; (`flashtex-viewer'), which draws a re-typeset page from its display list
+;; as soon as it arrives, without waiting for the compile's PDF.  The
+;; viewer takes its keys and colours from the user's zathurarc.  The
+;; frames' source spans give forward and inverse search.
+;;
+;; The host writes the buffers it is sent to disk before compiling, so it
+;; works on a private copy of the project directory, never on the original.
+;; That copy holds an empty `flashtex-preview.tex', so a document can tell
+;; it is being previewed: \IfFileExists{flashtex-preview.tex}{...}{...}.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'compile)
+(require 'seq)
+(require 'subr-x)
+
+(defgroup flashtex nil
+  "Live pdfLaTeX preview through FlashTeX."
+  :group 'tex)
+
+(defcustom flashtex-host-program "flashtex-host"
+  "The FlashTeX engine host executable."
+  :type 'string)
+
+(defcustom flashtex-viewer-program "flashtex-viewer"
+  "The viewer executable."
+  :type 'string)
+
+(defcustom flashtex-delay 0
+  "Seconds to wait after a change before compiling."
+  :type 'number)
+
+(defcustom flashtex-follow-edits t
+  "Whether the preview follows point in the buffer last edited."
+  :type 'boolean)
+
+(defcustom flashtex-external-tools "auto"
+  "Whether the host runs bibtex, biber and makeindex when needed.
+Either \"auto\" or \"off\"."
+  :type '(choice (const "auto") (const "off")))
+
+(defcustom flashtex-crop 'off
+  "How the viewer cuts pages.
+Not at all (`off'), to the ink of all pages (`margins'), or to their text
+without page heads, feet and margin notes (`body').  The viewer's `c' key
+cycles through these."
+  :type '(choice (const off) (const margins) (const body)))
+
+(defcustom flashtex-tikz-externalize nil
+  "Whether `\\tikzexternalize' works in the preview.
+Externalizing needs shell escape, which the preview does not allow, so by
+default the preview typesets TikZ pictures in place."
+  :type 'boolean)
+
+(defcustom flashtex-excluded-directories '(".git" ".jj" "node_modules" "auto")
+  "Directory names left out of the project copy."
+  :type '(repeat string))
+
+(cl-defstruct (flashtex--session (:constructor flashtex--session-create)
+                                 (:copier nil))
+  main project dir mirror output socket host conn input
+  ready pending timer (id 0) edits
+  (resources (make-hash-table :test #'equal)) receiving
+  (page 0) (count 0) pdf
+  diagnostics (errors 0) status viewer (viewer-output "")
+  (pages (make-hash-table)) (files (make-hash-table)) (spans (make-hash-table))
+  last-buffer
+  ;; The first change not yet compiled, the one the running compile carries,
+  ;; and the latest measure of it reaching the screen: (ms . render ms).
+  key-time compile-key-time shown
+  ;; The newest compile while it runs (its id), the furthest page it has
+  ;; sent, and the page a held change waits for it to send.
+  running (reached -1) hold-page)
+
+(declare-function TeX-master-file "ext:tex")
+
+(defvar flashtex--sessions (make-hash-table :test #'equal)
+  "Running sessions, keyed by absolute main file name.")
+
+(defvar-local flashtex--session nil
+  "The session this buffer belongs to.")
+
+(defvar-local flashtex--tick nil
+  "The buffer's modification tick that the host has, once sent edits apply.
+Nil when the host needs the whole buffer.")
+
+(defvar-local flashtex--before nil
+  "Start and text of the region a pending change replaces.")
+
+;;;; Project copy
+
+(defun flashtex--copy-tree (from to output)
+  "Copy directory FROM to TO, creating the same subdirectories in OUTPUT."
+  (make-directory to t)
+  (make-directory output t)
+  (dolist (file (directory-files from t directory-files-no-dot-files-regexp t))
+    (let ((name (file-name-nondirectory file)))
+      (cond ((member name flashtex-excluded-directories))
+            ((file-directory-p file)
+             (unless (file-symlink-p file)
+               (flashtex--copy-tree file (expand-file-name name to)
+                                    (expand-file-name name output))))
+            ((file-regular-p file)
+             (copy-file file (expand-file-name name to) t t))))))
+
+(defun flashtex--relative (s file)
+  "FILE relative to the project of S, or nil when outside of it."
+  (let ((rel (file-relative-name file (flashtex--session-project s))))
+    (unless (string-prefix-p ".." rel) rel)))
+
+(defun flashtex--original (s file)
+  "The project file of S that FILE, a name the host reported, stands for."
+  (let ((abs (expand-file-name file (flashtex--session-mirror s))))
+    (if (string-prefix-p (flashtex--session-mirror s) abs)
+        (expand-file-name (substring abs (length (flashtex--session-mirror s)))
+                          (flashtex--session-project s))
+      abs)))
+
+;;;; Framing
+
+(defun flashtex--u32 (n)
+  "N as a little-endian u32 byte string."
+  (unibyte-string (logand n 255) (logand (ash n -8) 255)
+                  (logand (ash n -16) 255) (logand (ash n -24) 255)))
+
+(defun flashtex--u32-at (pos)
+  "The little-endian u32 at POS in the current unibyte buffer."
+  (logior (char-after pos) (ash (char-after (+ pos 1)) 8)
+          (ash (char-after (+ pos 2)) 16) (ash (char-after (+ pos 3)) 24)))
+
+(defun flashtex--send (s kind object)
+  "Send OBJECT as a JSON frame of KIND to the host of S."
+  (let ((body (json-serialize object)))
+    (process-send-string (flashtex--session-conn s)
+                         (concat (flashtex--u32 (1+ (length body)))
+                                 (unibyte-string kind) body))))
+
+(defconst flashtex--read-kinds '(#x41 #x42 #x45 #x47 #x48 #x49 #x4A #x4B)
+  "The kinds of host frames this client reads.")
+
+(defconst flashtex--viewer-kinds '(#x42 #x43 #x44 #x45 #x46)
+  "The kinds of host frames the viewer draws pages from.")
+
+(defun flashtex--u32-of (string i)
+  "The little-endian u32 at byte I of the unibyte STRING."
+  (logior (aref string i) (ash (aref string (+ i 1)) 8)
+          (ash (aref string (+ i 2)) 16) (ash (aref string (+ i 3)) 24)))
+
+(defun flashtex--json (body)
+  "Parse the JSON frame BODY."
+  (json-parse-string (decode-coding-string body 'utf-8)
+                     :object-type 'plist :null-object nil :false-object nil))
+
+(defun flashtex--next-frame (s)
+  "Take the next complete frame off the input of S, as (KIND . BODY), or nil.
+Frames of kinds this client does not read, such as font programs, come
+with an empty body.  Frames the viewer draws from are passed on to it."
+  (with-current-buffer (flashtex--session-input s)
+    (when (>= (buffer-size) 5)
+      (let ((len (flashtex--u32-at (point-min))))
+        (when (>= (buffer-size) (+ 4 len))
+          (let* ((kind (char-after (+ (point-min) 4)))
+                 (end (+ (point-min) 4 len))
+                 (frame (cons kind (if (memq kind flashtex--read-kinds)
+                                       (buffer-substring-no-properties (+ (point-min) 5) end)
+                                     "")))
+                 (raw (and (memq kind flashtex--viewer-kinds)
+                           (buffer-substring-no-properties (point-min) end))))
+            (delete-region (point-min) end)
+            (when raw (flashtex--forward-frame s kind raw))
+            frame))))))
+
+;;;; Host
+
+(defconst flashtex--marker "flashtex-preview.tex"
+  "A file that exists only in the preview's copy of the project.
+Documents and packages test for it to change what the preview typesets,
+for example to leave out comments that need several passes.")
+
+(defun flashtex--shadow-tikz-external (dir)
+  "Make `\\tikzexternalize' do nothing for documents compiled in DIR.
+TeX finds this copy of TikZ's `external' library before the installed
+one, which it loads; the main file stays as it is, so the engine's restart
+points into it stay valid."
+  (when-let* (((executable-find "kpsewhich"))
+              (real (car (process-lines-ignore-status
+                          "kpsewhich" "tikzlibraryexternal.code.tex"))))
+    (with-temp-file (expand-file-name "tikzlibraryexternal.code.tex" dir)
+      (insert "\\input{" real "}%
+\\edef\\flashtexrestorecat{\\catcode`\\noexpand\\@=\\the\\catcode`\\@}%
+\\catcode`\\@=11
+\\def\\tikzexternalize{\\pgfutil@ifnextchar[\\flashtex@ext@opt\\flashtex@ext@arg}%
+\\def\\flashtex@ext@opt[#1]{\\flashtex@ext@arg}%
+\\def\\flashtex@ext@arg{\\pgfutil@ifnextchar\\bgroup\\flashtex@ext@gobble\\relax}%
+\\def\\flashtex@ext@gobble#1{}%
+\\flashtexrestorecat
+"))))
+
+(defun flashtex--start (main)
+  "Start a session for the document MAIN and return it."
+  (let* ((dir (file-name-as-directory (make-temp-file "flashtex-" t)))
+         (s (flashtex--session-create
+             :main main
+             :project (file-name-directory main)
+             :dir dir
+             :mirror (expand-file-name "project/" dir)
+             :output (expand-file-name "output/" dir)
+             :socket (expand-file-name "host.sock" dir)
+             :input (generate-new-buffer " *flashtex-input*" t))))
+    (with-current-buffer (flashtex--session-input s)
+      (set-buffer-multibyte nil))
+    (flashtex--copy-tree (flashtex--session-project s)
+                         (flashtex--session-mirror s)
+                         (flashtex--session-output s))
+    (unless flashtex-tikz-externalize
+      (flashtex--shadow-tikz-external (flashtex--session-mirror s)))
+    (write-region "" nil (expand-file-name flashtex--marker (flashtex--session-mirror s)) nil 'silent)
+    (setf (flashtex--session-host s)
+          (make-process
+           :name "flashtex-host"
+           :buffer (with-current-buffer (get-buffer-create "*flashtex-host*")
+                     (erase-buffer)
+                     (current-buffer))
+           :command (list (flashtex--program flashtex-host-program)
+                          "--socket" (flashtex--session-socket s)
+                          "--once" "--accept-timeout" "60")
+           :noquery t
+           :filter (lambda (proc output)
+                     (with-current-buffer (process-buffer proc)
+                       (goto-char (point-max))
+                       (insert output)
+                       (when (and (not (flashtex--session-conn s))
+                                  (save-excursion
+                                    (search-backward "listening on" nil t)))
+                         (flashtex--connect s))))
+           :sentinel (lambda (_proc event)
+                       (when (gethash main flashtex--sessions)
+                         (message "flashtex-host: %s" (string-trim event))
+                         (flashtex--set-status s "host exited")))))
+    (puthash main s flashtex--sessions)
+    s))
+
+(defun flashtex--connect (s)
+  "Connect to the host of S and say hello."
+  (setf (flashtex--session-conn s)
+        (make-network-process
+         :name "flashtex" :family 'local :service (flashtex--session-socket s)
+         :coding 'binary :noquery t
+         :filter (lambda (_proc output) (flashtex--receive s output))
+         :sentinel #'ignore))
+  (flashtex--send s 1 '(:protocol "display-list-v3" :version [3 2]
+                        :client "flashtex.el")))
+
+(defun flashtex--stop (s)
+  "End session S and remove its files."
+  (remhash (flashtex--session-main s) flashtex--sessions)
+  (when-let* ((timer (flashtex--session-timer s))) (cancel-timer timer))
+  (when (process-live-p (flashtex--session-conn s))
+    (with-demoted-errors "FlashTeX: closing the connection: %S"
+      (flashtex--send s 4 (make-hash-table)))
+    (delete-process (flashtex--session-conn s)))
+  (when (process-live-p (flashtex--session-host s))
+    (delete-process (flashtex--session-host s)))
+  (kill-buffer (flashtex--session-input s))
+  (when (process-live-p (flashtex--session-viewer s))
+    (delete-process (flashtex--session-viewer s)))
+  (delete-directory (flashtex--session-dir s) t))
+
+(defun flashtex--stop-all ()
+  "End every session."
+  (mapc #'flashtex--stop (hash-table-values flashtex--sessions)))
+
+;;;; Compiling
+
+(defun flashtex--schedule (s)
+  "Compile S `flashtex-delay' seconds after the last change.
+A running compile is superseded once it has sent the page being edited:
+the host then stops it, so a slow compile does not hold up the next
+change.  Until then the change waits.  Superseding it earlier would leave
+that page out after a change that makes the engine start over from the
+first page (a new citation, the preamble): every keystroke's compile
+would be stopped before reaching it."
+  (setf (flashtex--session-pending s) t)
+  (when-let* ((timer (flashtex--session-timer s))) (cancel-timer timer))
+  (setf (flashtex--session-timer s) nil)
+  (when (and (flashtex--session-ready s) (not (flashtex--held s)))
+    (setf (flashtex--session-timer s)
+          (run-with-timer flashtex-delay nil #'flashtex--compile s))))
+
+(defun flashtex--held (s)
+  "Whether a change of S waits for the running compile to reach its page."
+  (when (flashtex--session-running s)
+    (let ((page (or (flashtex--session-hold-page s)
+                    (setf (flashtex--session-hold-page s)
+                          (or (car (flashtex--edit-target s)) (flashtex--session-page s))))))
+      (< (flashtex--session-reached s) page))))
+
+(defun flashtex--release (s)
+  "Compile the changes of S that waited, if any."
+  (when (and (flashtex--session-pending s) (not (flashtex--session-timer s)))
+    (flashtex--schedule s)))
+
+(defconst flashtex--max-edit 65536
+  "Changes replacing more characters than this send the whole buffer.")
+
+(defun flashtex--byte-exact-p ()
+  "Whether buffer positions map to the file's bytes as UTF-8 with LF."
+  (let ((cs buffer-file-coding-system))
+    (and (memq (coding-system-base cs) '(utf-8 utf-8-emacs prefer-utf-8 undecided us-ascii))
+         (memq (coding-system-eol-type cs) '(0 nil))
+         t)))
+
+(defun flashtex--before-change (beg end)
+  "Remember the text between BEG and END that a change will replace."
+  (setq flashtex--before
+        (and flashtex--tick (eql flashtex--tick (buffer-chars-modified-tick))
+             (<= (- end beg) flashtex--max-edit)
+             (cons beg (buffer-substring-no-properties beg end)))))
+
+(defun flashtex--after-change (beg end old-len)
+  "Queue the change of BEG..END (replacing OLD-LEN characters) for the host."
+  (when-let* ((s flashtex--session)
+              (rel (and buffer-file-name (flashtex--relative s buffer-file-name))))
+    (setf (flashtex--session-last-buffer s) (current-buffer))
+    (unless (flashtex--session-key-time s)
+      (setf (flashtex--session-key-time s) (float-time)))
+    (pcase-let ((`(,bbeg . ,old) flashtex--before))
+      (setq flashtex--before nil)
+      (if (not (and old (<= bbeg beg) (<= (+ (- beg bbeg) old-len) (length old))))
+          (setq flashtex--tick nil)
+        (push (list :path rel
+                    :offset (+ (1- (position-bytes bbeg))
+                               (string-bytes (substring old 0 (- beg bbeg))))
+                    :delete (string-bytes (substring old (- beg bbeg) (+ (- beg bbeg) old-len)))
+                    :insert (buffer-substring-no-properties beg end))
+              (flashtex--session-edits s))
+        (setq flashtex--tick (buffer-chars-modified-tick))))
+    (flashtex--schedule s)))
+
+(defun flashtex--changes (s)
+  "The buffers and edits of S the host does not have yet, as a cons."
+  (let (buffers full)
+    (dolist (buf (buffer-list))
+      (with-current-buffer buf
+        (when-let* (((eq flashtex--session s))
+                    (file buffer-file-name)
+                    (rel (flashtex--relative s file))
+                    ((not (eql flashtex--tick (buffer-chars-modified-tick)))))
+          (setq flashtex--tick (and (flashtex--byte-exact-p) (buffer-chars-modified-tick)))
+          (push rel full)
+          (push (list :path rel
+                      :text (save-restriction
+                              (widen)
+                              (buffer-substring-no-properties (point-min) (point-max))))
+                buffers))))
+    (prog1 (cons (vconcat buffers)
+                 (vconcat (cl-remove-if (lambda (e) (member (plist-get e :path) full))
+                                        (reverse (flashtex--session-edits s)))))
+      (setf (flashtex--session-edits s) nil))))
+
+(defun flashtex--compile (s)
+  "Send a COMPILE for the current state of S's buffers."
+  (setf (flashtex--session-timer s) nil
+        (flashtex--session-pending s) nil
+        (flashtex--session-running s) nil
+        (flashtex--session-hold-page s) nil
+        (flashtex--session-compile-key-time s) (flashtex--session-key-time s)
+        (flashtex--session-key-time s) nil)
+  (let ((changes (flashtex--changes s)))
+    (flashtex--send
+     s 2 (list :id (cl-incf (flashtex--session-id s))
+               :root (directory-file-name (flashtex--session-mirror s))
+               :main (file-relative-name (flashtex--session-main s)
+                                         (flashtex--session-project s))
+               :format "pdflatex"
+               :output_dir (directory-file-name (flashtex--session-output s))
+               :shell_escape "off"
+               :external_tools flashtex-external-tools
+               :incremental t
+               :viewport (flashtex--session-page s)
+               :buffers (car changes)
+               :edits (cdr changes)))))
+
+;;;; Replies
+
+(defun flashtex--receive (s output)
+  "Handle OUTPUT from the host of S.
+Writing to the viewer can run this filter again before it returns; such
+nested calls only queue their output for the outer one."
+  (with-current-buffer (flashtex--session-input s)
+    (goto-char (point-max))
+    (insert output))
+  (unless (flashtex--session-receiving s)
+    (setf (flashtex--session-receiving s) t)
+    (unwind-protect
+        (while-let ((frame (flashtex--next-frame s)))
+          (flashtex--handle s (car frame) (cdr frame)))
+      (setf (flashtex--session-receiving s) nil))))
+
+(defun flashtex--handle (s kind body)
+  "Handle the host frame of KIND with BODY for S."
+  (pcase kind
+    (#x41 (flashtex--hello s (flashtex--json body)))
+    (#x42 (flashtex--started s (flashtex--json body)))
+    (#x45 (flashtex--page s body))
+    (#x47 (flashtex--sources s (flashtex--json body)))
+    (#x48 (push (flashtex--json body) (flashtex--session-diagnostics s)))
+    (#x4B (setf (flashtex--session-count s)
+                (plist-get (flashtex--json body) :count)))
+    (#x49 (flashtex--done s (flashtex--json body)))
+    (#x4A (let ((err (flashtex--json body)))
+            (message "FlashTeX: %s" (or (plist-get err :message) err))))))
+
+(defun flashtex--hello (s hello)
+  "Check the host's HELLO and start compiling S."
+  (if (not (member "incremental" (append (plist-get hello :capabilities) nil)))
+      (message "FlashTeX: the host does not compile incrementally")
+    (setf (flashtex--session-ready s) t)
+    (flashtex--schedule s)))
+
+(defun flashtex--started (s started)
+  "Reset the per-compile state of S for the compile STARTED.
+Follow-up compiles after bibtex or makeindex start without a COMPILE."
+  (setf (flashtex--session-diagnostics s) nil)
+  (when (eql (plist-get started :id) (flashtex--session-id s))
+    (setf (flashtex--session-running s) (plist-get started :id)
+          (flashtex--session-reached s) -1
+          (flashtex--session-hold-page s) nil))
+  (unless (plist-get started :keep)
+    (mapc #'clrhash (list (flashtex--session-resources s) (flashtex--session-pages s)
+                          (flashtex--session-files s) (flashtex--session-spans s)))))
+
+(defun flashtex--page (s body)
+  "Keep the items of the PAGE BODY for source lookups in S."
+  (let ((index (flashtex--u32-of body 0))
+        (offset 124)
+        items)
+    (dotimes (_ (flashtex--u32-of body 120))
+      (let ((len (flashtex--u32-of body (+ offset 4))))
+        (when (= (flashtex--u32-of body offset) 3)
+          (setq items (substring body (+ offset 8) (+ offset 8 len))))
+        (setq offset (+ offset 8 len))))
+    (puthash index (cons items nil) (flashtex--session-pages s))
+    (when (flashtex--session-running s)
+      (setf (flashtex--session-reached s) (max index (flashtex--session-reached s)))
+      (let ((page (flashtex--session-hold-page s)))
+        (when (and page (>= index page))
+          (flashtex--release s))))))
+
+(defun flashtex--sources (s sources)
+  "Record the files and source spans of SOURCES for S."
+  (seq-doseq (file (plist-get sources :files))
+    (puthash (aref file 0) (file-truename (flashtex--original s (aref file 1)))
+             (flashtex--session-files s)))
+  (seq-doseq (span (plist-get sources :spans))
+    (puthash (aref span 0) (cons (aref span 1) (aref span 2)) (flashtex--session-spans s))))
+
+(defun flashtex--done (s done)
+  "Publish the PDF of a finished compile DONE and refresh the preview of S.
+Only the latest compile counts: the host's own follow-up compiles after
+bibtex or makeindex carry their compile's id, and one that a newer compile
+superseded ends as cancelled."
+  (let* ((status (plist-get done :status))
+         (pdf (plist-get done :pdf))
+         (pages (or (plist-get done :pages) 0))
+         (latest (eql (plist-get done :id) (flashtex--session-id s))))
+    (when latest
+      (setf (flashtex--session-running s) nil
+            (flashtex--session-hold-page s) nil))
+    (when (and latest (not (equal status "cancelled")))
+      (when (and pdf (> pages 0))
+        (let ((published (expand-file-name "preview.pdf" (flashtex--session-dir s)))
+              (staged (expand-file-name "next.pdf" (flashtex--session-dir s))))
+          (copy-file pdf staged t)
+          (rename-file staged published t)
+          (setf (flashtex--session-pdf s) published)))
+      (setf (flashtex--session-count s) pages)
+      (maphash (lambda (k _) (when (>= k pages) (remhash k (flashtex--session-pages s))))
+               (flashtex--session-pages s))
+      (flashtex--report s done)
+      (let ((target (and flashtex-follow-edits (flashtex--edit-target s))))
+        (setf (flashtex--session-page s)
+              (max 0 (min (if target (car target) (flashtex--session-page s))
+                          (1- (max pages 1)))))
+        (flashtex--show s (cdr target))))
+    (when latest
+      (flashtex--release s))))
+
+(defun flashtex--record-stats (s done)
+  "Append a line about the compile DONE of S to the buffer `*flashtex-stats*'.
+\"shown\" is the time from the change to its page on screen, when the
+viewer showed it before the compile ended, and \"render\" what drawing
+that page took in the viewer."
+  (with-current-buffer (get-buffer-create "*flashtex-stats*")
+    (goto-char (point-max))
+    (when (= (point) 1)
+      (insert "shown  render    ms  first  mode         restart  converged  typeset  passes  cause/reason\n"))
+    (let ((num (lambda (k) (or (plist-get done k) "-")))
+          (shown (flashtex--session-shown s)))
+      (setf (flashtex--session-shown s) nil)
+      (insert (format "%5s  %6s  %4.0f  %5s  %-11s  %7s  %9s  %7s  %6s  %s\n"
+                      (if shown (format "%.0f" (car shown)) "-")
+                      (if shown (format "%.0f" (cdr shown)) "-")
+                      (or (plist-get done :elapsed_ms) 0)
+                      (if-let* ((v (plist-get done :first_page_ms))) (format "%.0f" v) "-")
+                      (or (plist-get done :mode) (plist-get done :status))
+                      (funcall num :restart_page) (funcall num :converged_at)
+                      (funcall num :typeset_pages) (funcall num :passes)
+                      (string-join (delq nil (list (plist-get done :cause)
+                                                   (plist-get done :cold_reason)))
+                                   " "))))))
+
+(defun flashtex--report (s done)
+  "Write the diagnostics of S to its log and summarize DONE in the status."
+  (let ((diags (reverse (flashtex--session-diagnostics s)))
+        (errors 0))
+    (with-current-buffer (get-buffer-create "*flashtex-log*")
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (dolist (d diags)
+          (when (equal (plist-get d :severity) "error") (cl-incf errors))
+          (insert (format "%s:%s: %s: %s\n"
+                          (if-let* ((file (plist-get d :file)))
+                              (flashtex--original s file)
+                            (flashtex--session-main s))
+                          (or (plist-get d :line) 1)
+                          (plist-get d :severity)
+                          (plist-get d :message))))
+        (unless (derived-mode-p 'compilation-mode)
+          (compilation-mode))))
+    (setf (flashtex--session-errors s) errors)
+    (force-mode-line-update t)
+    (flashtex--record-stats s done)
+    (flashtex--set-status
+     s (format "%s %s, %.0f ms%s"
+               (plist-get done :status) (or (plist-get done :mode) "")
+               (or (plist-get done :elapsed_ms) 0)
+               (if (> errors 0) (format ", %d error%s" errors (if (= errors 1) "" "s")) "")))))
+
+;;;; Source mapping
+
+(defconst flashtex--sp-per-bp 65781.76
+  "Scaled points per PDF point.")
+
+(defconst flashtex--item-sizes [nil 14 17 4 4 8 8 0 0 nil nil 4 4 1 4]
+  "Operand bytes of each display-list item opcode; nil when variable.")
+
+(defun flashtex--i32-of (string i)
+  "The little-endian i32 at byte I of the unibyte STRING."
+  (let ((n (flashtex--u32-of string i)))
+    (if (>= n #x80000000) (- n #x100000000) n)))
+
+(defun flashtex--decode (items)
+  "The glyphs of the page ITEMS that have a source, as [X Y SPAN COLUMN].
+X and Y are the glyph origin in PDF points from the top-left corner."
+  (let ((i 0) (n (length items)) (span 0) points)
+    (while (< i n)
+      (let* ((op (aref items i))
+             (size (and (< op (length flashtex--item-sizes))
+                        (aref flashtex--item-sizes op))))
+        (setq i (1+ i))
+        (cond ((= op 1)
+               (unless (= span 0)
+                 (push (vector (/ (flashtex--i32-of items (+ i 4)) flashtex--sp-per-bp)
+                               (/ (flashtex--i32-of items (+ i 8)) flashtex--sp-per-bp)
+                               span
+                               (logior (aref items (+ i 12)) (ash (aref items (+ i 13)) 8)))
+                       points)))
+              ((= op 12) (setq span (flashtex--u32-of items i)))
+              ((memq op '(9 10)) (setq size (1+ (* 8 (aref items i)))))
+              ((not size) (error "FlashTeX: unknown display-list item %d" op)))
+        (setq i (+ i size))))
+    (vconcat (nreverse points))))
+
+(defun flashtex--points (s page)
+  "The decoded glyphs of PAGE of S, decoding them once."
+  (when-let* ((entry (gethash page (flashtex--session-pages s))))
+    (or (cdr entry)
+        (setcdr entry (if (car entry) (flashtex--decode (car entry)) [])))))
+
+(defun flashtex--source (s point)
+  "The (FILE LINE BYTE-COLUMN) of the glyph POINT of S, or nil."
+  (when-let* ((span (gethash (aref point 2) (flashtex--session-spans s)))
+              (file (gethash (car span) (flashtex--session-files s))))
+    (list file (cdr span) (aref point 3))))
+
+(defun flashtex--forward (s file line column &optional exact)
+  "Where S typeset LINE (and byte COLUMN) of FILE, as (PAGE X0 Y0 X1 Y1).
+The rectangle covers the glyphs of the line on the page, in points.  Lines
+that typeset nothing match a neighbour within two lines, unless EXACT.
+Pages near the current one are searched first."
+  (let ((wanted (make-hash-table)) (best-delta (if exact 1 3)))
+    (maphash (lambda (id fid) (when (equal fid file) (puthash id t wanted)))
+             (flashtex--session-files s))
+    (let ((spans (make-hash-table)))
+      (maphash (lambda (span src)
+                 (when (gethash (car src) wanted)
+                   (let ((delta (abs (- (cdr src) line))))
+                     (when (< delta best-delta) (setq best-delta delta) (clrhash spans))
+                     (when (= delta best-delta) (puthash span t spans)))))
+               (flashtex--session-spans s))
+      (when (> (hash-table-count spans) 0)
+        (let* ((count (flashtex--session-count s))
+               (current (flashtex--session-page s))
+               (order (sort (number-sequence 0 (1- count))
+                            :key (lambda (p) (abs (- p current))))))
+          (cl-loop for page in order
+                   for hits = (cl-remove-if-not (lambda (p) (gethash (aref p 2) spans))
+                                                (flashtex--points s page))
+                   when (> (length hits) 0)
+                   return (flashtex--line-rect page hits column)))))))
+
+(defun flashtex--line-rect (page hits column)
+  "The rectangle on PAGE around the glyphs of HITS in the row nearest COLUMN."
+  (let* ((anchor (car (sort (append hits nil)
+                            :key (lambda (p) (abs (- (aref p 3) column))))))
+         ;; Within half a line: sub- and superscripts share the row.
+         (row (seq-filter (lambda (p) (< (abs (- (aref p 1) (aref anchor 1))) 6)) hits))
+         (xs (mapcar (lambda (p) (aref p 0)) row))
+         (ys (mapcar (lambda (p) (aref p 1)) row)))
+    (list page (apply #'min xs) (- (apply #'min ys) 8)
+          (+ (apply #'max xs) 5) (+ (apply #'max ys) 3))))
+
+(defun flashtex--inverse (s page x y)
+  "The (FILE LINE BYTE-COLUMN) of the glyph S typeset nearest X, Y on PAGE."
+  (let ((best nil) (best-d (expt 32 2)))
+    ;; Y is a click, usually above the glyph's baseline: weigh lines more
+    ;; than columns.
+    (seq-doseq (p (or (flashtex--points s page) []))
+      (let ((d (+ (expt (- x (aref p 0)) 2) (* 4 (expt (+ (- y (aref p 1)) 3) 2)))))
+        (when (and (< d best-d) (flashtex--source s p))
+          (setq best p best-d d))))
+    (and best (flashtex--source s best))))
+
+(defun flashtex--position-source ()
+  "The (FILE LINE BYTE-COLUMN) of point."
+  (save-restriction
+    (widen)
+    (list (file-truename buffer-file-name) (line-number-at-pos nil t)
+          (string-bytes (buffer-substring-no-properties (line-beginning-position) (point))))))
+
+(defun flashtex--goto-source (file line column)
+  "Visit FILE at LINE and byte COLUMN, in a window of this frame."
+  (let ((buf (find-file-noselect file)))
+    (pop-to-buffer buf '((display-buffer-reuse-window display-buffer-same-window)))
+    (widen)
+    (goto-char (point-min))
+    (forward-line (1- line))
+    (unless (= column #xFFFF)
+      (goto-char (min (line-end-position)
+                      (or (byte-to-position (+ (position-bytes (point)) column)) (point)))))
+    (select-frame-set-input-focus (selected-frame))))
+
+(defun flashtex--edit-target (s)
+  "Where S typeset point of the buffer last edited, like `flashtex--forward'."
+  (when-let* ((buf (flashtex--session-last-buffer s))
+              ((buffer-live-p buf)))
+    (with-current-buffer buf
+      (apply #'flashtex--forward s (append (flashtex--position-source) '(t))))))
+
+(defun flashtex-forward-search ()
+  "Show the text at point in the viewer."
+  (interactive)
+  (let ((s (flashtex--current)))
+    (flashtex--open-viewer s)
+    (if-let* ((target (apply #'flashtex--forward s (flashtex--position-source))))
+        (progn
+          (setf (flashtex--session-page s) (car target))
+          (flashtex--viewer-send s (list :page (car target) :mark (vconcat (cdr target)))))
+      (message "FlashTeX: nothing typeset from this line"))))
+
+;;;; Viewer
+
+(defun flashtex--title (s)
+  "The viewer's window title for S."
+  (format "%s · %s" (file-name-nondirectory (flashtex--session-main s))
+          (or (flashtex--session-status s) "starting")))
+
+(defun flashtex--set-status (s status)
+  "Set the STATUS of S, shown in the viewer's title."
+  (setf (flashtex--session-status s) status))
+
+(defun flashtex--viewer-write (s frame)
+  "Write the FRAME to the viewer of S, when it runs."
+  (when (process-live-p (flashtex--session-viewer s))
+    (process-send-string (flashtex--session-viewer s) frame)))
+
+(defun flashtex--viewer-send (s object)
+  "Send the message OBJECT to the viewer of S, when it runs."
+  (let ((body (json-serialize object)))
+    (flashtex--viewer-write s (concat (flashtex--u32 (1+ (length body))) (unibyte-string 0) body))))
+
+(defun flashtex--forward-frame (s kind frame)
+  "Pass the host FRAME of KIND on to the viewer of S.
+Fonts, images and forms are sent once per connection, so they are kept
+for a viewer started later."
+  (pcase kind
+    ((or #x43 #x46) (puthash (cons kind (substring frame 5 9)) frame (flashtex--session-resources s)))
+    (#x44 (puthash (cons kind (plist-get (flashtex--json (substring frame 5)) :id))
+                   frame (flashtex--session-resources s))))
+  (flashtex--viewer-write s frame))
+
+(defun flashtex--show (s &optional focus)
+  "Send the viewer of S the published PDF.
+FOCUS is a rectangle of the current page to scroll into view."
+  (when (flashtex--session-pdf s)
+    (flashtex--viewer-send
+     s (list :pdf (flashtex--session-pdf s)
+             :pages (flashtex--session-count s)
+             :page (flashtex--session-page s)
+             :focus (if focus (vconcat focus) :null)
+             :title (flashtex--title s)))))
+
+(defun flashtex--viewer-receive (s output)
+  "Handle the page turns and clicks the viewer of S reports in OUTPUT."
+  (let ((lines (split-string (concat (flashtex--session-viewer-output s) output) "\n")))
+    (setf (flashtex--session-viewer-output s) (car (last lines)))
+    (dolist (line (butlast lines))
+      (when-let* ((msg (ignore-error json-error (json-parse-string line :object-type 'plist))))
+        (when-let* ((page (plist-get msg :page)))
+          (setf (flashtex--session-page s) page))
+        (when-let* ((page (plist-get msg :shown))
+                    (since (flashtex--session-compile-key-time s)))
+          (setf (flashtex--session-compile-key-time s) nil
+                (flashtex--session-shown s)
+                (cons (* 1000 (- (float-time) since)) (plist-get msg :ms))))
+        (when-let* ((click (plist-get msg :click)))
+          (if-let* ((source (flashtex--inverse s (aref click 0) (aref click 1) (aref click 2))))
+              (apply #'flashtex--goto-source source)
+            (message "FlashTeX: no source for this position")))))))
+
+(defun flashtex--open-viewer (s)
+  "Start the viewer of S unless it runs."
+  (unless (process-live-p (flashtex--session-viewer s))
+    (setf (flashtex--session-viewer-output s) "")
+    (setf (flashtex--session-viewer s)
+          (make-process
+           :name "flashtex-viewer" :command (list (flashtex--program flashtex-viewer-program))
+           :connection-type 'pipe :noquery t :coding '(utf-8-unix . binary)
+           :stderr (get-buffer-create " *flashtex-viewer-errors*")
+           :filter (lambda (_proc output) (flashtex--viewer-receive s output))
+           :sentinel #'ignore))
+    (flashtex--viewer-send s (list :crop (symbol-name flashtex-crop)))
+    (maphash (lambda (_ frame) (flashtex--viewer-write s frame))
+             (flashtex--session-resources s))
+    (flashtex--show s)))
+
+(defun flashtex--current ()
+  "The session of the current buffer."
+  (or flashtex--session (user-error "No FlashTeX preview here")))
+
+(defun flashtex-viewer ()
+  "Open the viewer of the current document again."
+  (interactive)
+  (flashtex--open-viewer (flashtex--current)))
+
+(defun flashtex-show-log ()
+  "Show the diagnostics of the last compile."
+  (interactive)
+  (display-buffer "*flashtex-log*"))
+
+(defun flashtex-resync ()
+  "Copy the project files to the host again and recompile.
+Use this after files that are not visited in Emacs changed on disk."
+  (interactive)
+  (let ((s (flashtex--current)))
+    (flashtex--copy-tree (flashtex--session-project s) (flashtex--session-mirror s)
+                         (flashtex--session-output s))
+    (flashtex--resend s)))
+
+(defun flashtex--resend (s)
+  "Send the whole of every buffer of S with the next compile."
+  (dolist (buf (buffer-list))
+    (when (eq (buffer-local-value 'flashtex--session buf) s)
+      (with-current-buffer buf (setq flashtex--tick nil))))
+  (flashtex--schedule s))
+
+;;;; Installation
+
+(defcustom flashtex-install-directory (locate-user-emacs-file "flashtex/")
+  "Where `flashtex-install' puts the engine host and the viewer.
+The programs are looked for there when they are not on the variable
+`exec-path'."
+  :type 'directory)
+
+(defconst flashtex--source-directory
+  (file-name-directory (file-truename (or load-file-name buffer-file-name default-directory)))
+  "The directory flashtex.el comes from.
+In a source checkout, the build files are next to it.")
+
+(defconst flashtex--viewer-check
+  "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk; import pymupdf"
+  "Python code that fails when the viewer's modules are missing.")
+
+(defun flashtex--program (program)
+  "The executable of PROGRAM.
+On the variable `exec-path', else the one `flashtex-install' installed."
+  (or (executable-find program)
+      (let ((file (expand-file-name program (expand-file-name "bin" flashtex-install-directory))))
+        (and (file-executable-p file) file))))
+
+(defun flashtex--missing ()
+  "The programs the preview needs that are not installed."
+  (seq-remove #'flashtex--program (list flashtex-host-program flashtex-viewer-program)))
+
+(defun flashtex--install-problems ()
+  "What building and running the programs needs and is missing, as strings."
+  (let (problems)
+    (unless (file-exists-p (expand-file-name "Makefile" flashtex--source-directory))
+      (push (format "%s has no build files; install the programs as flashtex.el's \
+README describes" flashtex--source-directory)
+            problems))
+    (dolist (tool '("git" "make" "cargo" "cc" "python3"))
+      (unless (executable-find tool)
+        (push (format "`%s' is not on `exec-path'" tool) problems)))
+    (unless (executable-find "kpsewhich")
+      (push "TeX Live is not on `exec-path' (no `kpsewhich')" problems))
+    (when (and (executable-find "python3")
+               (/= 0 (call-process "python3" nil nil nil "-c" flashtex--viewer-check)))
+      (push "Python cannot load GTK 4 (PyGObject) or PyMuPDF" problems))
+    (nreverse problems)))
+
+;;;###autoload
+(defun flashtex-install (&optional then)
+  "Build the engine host and install it and the viewer.
+Fetch FlashTeX's sources, apply flashtex.el's patches and build them in a
+compilation buffer, with the Makefile next to flashtex.el; install the
+results into `flashtex-install-directory'.  This takes a few minutes and
+needs git, make, cargo (a recent stable Rust) and a C compiler; the viewer
+needs Python with PyGObject (GTK 4) and PyMuPDF.  Call THEN, if non-nil,
+once the installation succeeded."
+  (interactive)
+  (when-let* ((problems (flashtex--install-problems)))
+    (user-error "FlashTeX cannot be installed: %s" (string-join problems "; ")))
+  (let* ((dir (directory-file-name (expand-file-name flashtex-install-directory)))
+         (default-directory flashtex--source-directory)
+         (buffer (compilation-start
+                  (mapconcat #'shell-quote-argument
+                             (list "make" (concat "BUILD=" dir "/build") (concat "PREFIX=" dir)
+                                   "install")
+                             " ")
+                  nil (lambda (_) "*flashtex-install*"))))
+    (with-current-buffer buffer
+      (add-hook 'compilation-finish-functions
+                (lambda (_buffer status)
+                  (if (not (string-prefix-p "finished" status))
+                      (message "FlashTeX: the installation failed; see %s" (buffer-name buffer))
+                    (message "FlashTeX: installed in %s" dir)
+                    (when then (funcall then))))
+                nil t))))
+
+(defun flashtex--offer-install (missing buffer)
+  "Offer to install the MISSING programs, then preview BUFFER."
+  (let ((what (string-join missing " and ")))
+    (if (and (not noninteractive)
+             (y-or-n-p (format "FlashTeX: %s not found.  Build and install it now (a few minutes)? "
+                               what)))
+        (flashtex-install (lambda ()
+                            (when (buffer-live-p buffer)
+                              (with-current-buffer buffer (flashtex-mode 1)))))
+      (message "FlashTeX: %s not found; `M-x flashtex-install' installs it" what))))
+
+;;;; Minor mode
+
+(defun flashtex--main-file ()
+  "The absolute name of the document the current buffer belongs to."
+  (expand-file-name
+   (if (fboundp 'TeX-master-file)
+       (TeX-master-file "tex")
+     (or buffer-file-name (user-error "Buffer is not visiting a file")))))
+
+(defun flashtex--after-revert ()
+  "Send the reverted buffer whole."
+  (setq flashtex--tick nil)
+  (flashtex--schedule flashtex--session))
+
+(defun flashtex--detach ()
+  "Detach the current buffer from its session, ending it when unused."
+  (when-let* ((s flashtex--session))
+    (setq flashtex--session nil)
+    (unless (cl-some (lambda (buf) (and (not (eq buf (current-buffer)))
+                                        (eq (buffer-local-value 'flashtex--session buf) s)))
+                     (buffer-list))
+      (flashtex--stop s))))
+
+(defun flashtex--lighter ()
+  "The mode line lighter: the number of errors of the last compile, if any."
+  (let ((errors (and flashtex--session (flashtex--session-errors flashtex--session))))
+    (if (and errors (> errors 0))
+        (propertize (format " ⚡%d" errors) 'face 'error)
+      " ⚡")))
+
+(defvar-keymap flashtex-mode-map
+  "C-c C-v" #'flashtex-forward-search)
+
+;;;###autoload
+(define-minor-mode flashtex-mode
+  "Live preview of the current LaTeX document through FlashTeX.
+\\<flashtex-mode-map>\\[flashtex-forward-search] shows the text at point in the
+viewer; Ctrl+click in the viewer shows the source of the text clicked."
+  :lighter (:eval (flashtex--lighter))
+  (if (and flashtex-mode (flashtex--missing))
+      (progn
+        (setq flashtex-mode nil)
+        (flashtex--offer-install (flashtex--missing) (current-buffer)))
+    (if flashtex-mode
+        (let ((main (flashtex--main-file)))
+          (setq flashtex--session (or (gethash main flashtex--sessions)
+                                      (flashtex--start main)))
+          (unless (flashtex--relative flashtex--session buffer-file-name)
+            (message "FlashTeX: %s is outside of the project directory" buffer-file-name))
+          (setq flashtex--tick nil)
+          (add-hook 'before-change-functions #'flashtex--before-change nil t)
+          (add-hook 'after-change-functions #'flashtex--after-change nil t)
+          (add-hook 'after-revert-hook #'flashtex--after-revert nil t)
+          (add-hook 'kill-buffer-hook #'flashtex--detach nil t)
+          (add-hook 'kill-emacs-hook #'flashtex--stop-all)
+          (flashtex--open-viewer flashtex--session)
+          (flashtex--schedule flashtex--session))
+      (remove-hook 'before-change-functions #'flashtex--before-change t)
+      (remove-hook 'after-change-functions #'flashtex--after-change t)
+      (remove-hook 'after-revert-hook #'flashtex--after-revert t)
+      (remove-hook 'kill-buffer-hook #'flashtex--detach t)
+      (flashtex--detach))))
+
+;;;###autoload
+(defun flashtex-attach ()
+  "Enable `flashtex-mode' when the document of this buffer has a session.
+Meant for `hack-local-variables-hook', so that chapters opened while a
+document is previewed join its preview once `TeX-master' is known."
+  (when (and buffer-file-name (not flashtex-mode)
+             (> (hash-table-count flashtex--sessions) 0)
+             (derived-mode-p 'LaTeX-mode 'latex-mode)
+             (gethash (ignore-error user-error (flashtex--main-file)) flashtex--sessions))
+    (flashtex-mode 1)))
+
+(provide 'flashtex)
+
+;;; flashtex.el ends here
