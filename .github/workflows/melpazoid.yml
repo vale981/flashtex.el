@@ -1,0 +1,39 @@
+# melpazoid <https://github.com/riscy/melpazoid> build checks.
+
+name: melpazoid
+on: [push, pull_request]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with: { python-version: '3.10' }
+    # melpazoid evaluates the recipe with the runner's Emacs.
+    - uses: purcell/setup-emacs@master
+      with: { version: '30.1' }
+    - name: Install
+      run: |
+        emacs --version
+        git clone https://github.com/riscy/melpazoid.git ~/melpazoid
+    # melpazoid builds its image with --quiet, which hides why a build
+    # fails.  Build it here with output first; melpazoid then reuses the
+    # cached layers.
+    - name: Build melpazoid's image
+      run: |
+        # mirrors.kernel.org resets the Emacs tarball download from the
+        # runners; fetch from the GNU mirror redirector with retries.
+        sed -i 's#curl -fsSL https://mirrors.kernel.org/gnu/\(emacs/[^ ]*\) | tar -xz -C /tmp#curl -fsSL --retry 5 --retry-all-errors -o /tmp/emacs.tar.gz https://ftpmirror.gnu.org/\1 \&\& tar -xzf /tmp/emacs.tar.gz -C /tmp#' ~/melpazoid/docker/Dockerfile
+        # The inputs melpazoid.py normally writes before building.
+        mkdir -p ~/melpazoid/pkg
+        touch ~/melpazoid/_requirements.el ~/melpazoid/_native_deps
+        make -C ~/melpazoid image DOCKER_OUTPUT=--progress=plain
+    - name: Run
+      env:
+        LOCAL_REPO: ${{ github.workspace }}
+        # The build files go into the package for `flashtex-install'.
+        RECIPE: (flashtex :fetcher github :repo "vale981/flashtex.el" :files ("flashtex.el" "Makefile" ("bin" "bin/*") ("patches" "patches/*") ("viewer" "viewer/*") ("nix" "nix/flashtex-source.json")))
+        EXIST_OK: true
+      run: echo $GITHUB_REF && make -C ~/melpazoid
