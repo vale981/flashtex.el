@@ -19,7 +19,7 @@ FLASHTEX_REV := $(shell sed -n 's/.*"rev": *"\([0-9a-f]*\)".*/\1/p' nix/flashtex
 SOURCE := $(BUILD)/flashtex
 HOST := $(SOURCE)/target/release/flashtex-host
 
-.PHONY: all install install-host install-viewer uninstall clean
+.PHONY: all install install-host install-viewer dist uninstall clean
 
 all: $(HOST)
 
@@ -46,6 +46,24 @@ install-host: $(HOST)
 
 install-viewer:
 	install -Dm755 viewer/flashtex-viewer.py $(DESTDIR)$(BINDIR)/flashtex-viewer
+
+# A tarball laid out like an installation (bin/, libexec/flashtex/), whose
+# wrapper finds the engine relative to itself: what flashtex-install
+# downloads from a release.
+ARCH ?= $(shell uname -m)
+DIST := $(BUILD)/flashtex-$(ARCH)-linux.tar.gz
+
+dist: $(DIST)
+
+$(DIST): $(HOST) bin/flashtex-host.in viewer/flashtex-viewer.py
+	rm -rf $(BUILD)/dist
+	install -Dm755 $(HOST) $(BUILD)/dist/libexec/flashtex/flashtex-host
+	install -Dm644 $(SOURCE)/crates/flashtex-engine/pdftex.pool $(BUILD)/dist/libexec/flashtex/pdftex.pool
+	mkdir -p $(BUILD)/dist/bin
+	sed 's|@LIBEXECDIR@|"$$(dirname "$$(readlink -f "$$0")")/../libexec/flashtex"|' bin/flashtex-host.in > $(BUILD)/dist/bin/flashtex-host
+	chmod 755 $(BUILD)/dist/bin/flashtex-host
+	install -Dm755 viewer/flashtex-viewer.py $(BUILD)/dist/bin/flashtex-viewer
+	tar -C $(BUILD)/dist -czf $@ bin libexec
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/flashtex-host $(DESTDIR)$(BINDIR)/flashtex-viewer

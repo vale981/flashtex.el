@@ -1,0 +1,54 @@
+# Prebuilt programs for flashtex-install: on a version tag (v0.1.0), build
+# the engine host for each architecture and publish it, with the viewer, as
+# a GitHub release with SHA256SUMS.
+
+name: release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # The oldest supported runners: the binaries need a glibc at
+          # least as new as the one they are built against.
+          - { arch: x86_64, runner: ubuntu-22.04 }
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+    - uses: actions/checkout@v6
+    - name: Check the tag against the package version
+      run: |
+        version=$(sed -n 's/^;; Version: //p' flashtex.el)
+        grep -q "(defconst flashtex-version \"$version\"" flashtex.el
+        test "v$version" = "$GITHUB_REF_NAME"
+    - name: Install Rust
+      run: rustup toolchain install stable --profile minimal && rustup default stable
+    - name: Build
+      run: make dist ARCH=${{ matrix.arch }}
+    - name: Show the libraries the engine links
+      run: ldd build/flashtex/target/release/flashtex-host
+    - uses: actions/upload-artifact@v4
+      with:
+        name: flashtex-${{ matrix.arch }}-linux
+        path: build/flashtex-${{ matrix.arch }}-linux.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/download-artifact@v4
+      with: { merge-multiple: true }
+    - name: Publish
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        sha256sum flashtex-*-linux.tar.gz > SHA256SUMS
+        gh release create "$GITHUB_REF_NAME" flashtex-*-linux.tar.gz SHA256SUMS \
+          --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+          --notes "The engine host (FlashTeX with flashtex.el's patches) and the viewer, for flashtex-install."

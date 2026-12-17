@@ -36,4 +36,4 @@ jobs:
         # The build files go into the package for `flashtex-install'.
         RECIPE: (flashtex :fetcher github :repo "vale981/flashtex.el" :files ("flashtex.el" "Makefile" ("bin" "bin/*") ("patches" "patches/*") ("viewer" "viewer/*") ("nix" "nix/flashtex-source.json")))
         EXIST_OK: true
-      run: echo $GITHUB_REF && make -C ~/melpazoid
+      run: echo "$GITHUB_REF" && make -C ~/melpazoid
