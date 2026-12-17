@@ -76,16 +76,21 @@ with straight.el:
 
 or from the checkout, added to `load-path`, with `(require 'flashtex)`.
 
-The same build also runs from Emacs: when `flashtex-mode` cannot find the
-programs, it offers to build and install them, as `M-x flashtex-install`
-does. It checks for the tools and Python modules first and says what is
-missing, then runs the Makefile in a compilation buffer and installs into
-`~/.emacs.d/flashtex/` (`flashtex-install-directory`), where flashtex.el
-looks when the programs are not on `PATH`.
+The programs also install from Emacs: when `flashtex-mode` cannot find
+them, it offers to install them, as `M-x flashtex-install` does. That
+downloads the prebuilt programs of the release matching the package version
+(x86_64 and aarch64 Linux, built on Ubuntu 22.04, so glibc 2.35 or later),
+checks their SHA-256 and unpacks them into `~/.emacs.d/flashtex/`
+(`flashtex-install-directory`), where flashtex.el looks when the programs
+are not on `PATH`. Only the viewer's Python modules and TeX Live are needed
+then. Without a release for the version or architecture, or with a prefix
+argument (`C-u M-x flashtex-install`), it builds them from source with the
+Makefile instead, in a compilation buffer. Either way it first checks for
+what it needs and names what is missing.
 
-`test/distrobox.sh debian|arch|fedora` runs all of this in a fresh
-[distrobox](https://distrobox.it) container and checks that edits reach the
-viewer.
+`test/distrobox.sh debian|arch|fedora` runs these installations (`METHOD=make`,
+`build` or `download`) in a fresh [distrobox](https://distrobox.it)
+container and checks that edits reach the viewer.
 
 ### With Nix
 

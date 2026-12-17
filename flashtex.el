@@ -44,6 +44,7 @@
 (require 'cl-lib)
 (require 'compile)
 (require 'seq)
+(require 'url)
 (require 'subr-x)
 
 (defgroup flashtex nil
@@ -835,14 +836,30 @@ On the variable `exec-path', else the one `flashtex-install' installed."
   "The programs the preview needs that are not installed."
   (seq-remove #'flashtex--program (list flashtex-host-program flashtex-viewer-program)))
 
-(defun flashtex--install-problems ()
-  "What building and running the programs needs and is missing, as strings."
+(defconst flashtex-version "0.1.0"
+  "The version of flashtex.el, which picks the release to download.")
+
+(defcustom flashtex-release-url
+  "https://github.com/vale981/flashtex.el/releases/download/v%s/"
+  "Where `flashtex-install' downloads the prebuilt programs from.
+A format string giving the release's URL for `flashtex-version'.  The
+release holds flashtex-ARCH-linux.tar.gz per architecture and their
+SHA256SUMS."
+  :type 'string)
+
+(defun flashtex--install-problems (build)
+  "What installing and running the programs needs and is missing, as strings.
+With BUILD, what building them from source needs too."
   (let (problems)
-    (unless (file-exists-p (expand-file-name "Makefile" flashtex--source-directory))
-      (push (format "%s has no build files; install the programs as flashtex.el's \
+    (when build
+      (unless (file-exists-p (expand-file-name "Makefile" flashtex--source-directory))
+        (push (format "%s has no build files; install the programs as flashtex.el's \
 README describes" flashtex--source-directory)
-            problems))
-    (dolist (tool '("git" "make" "cargo" "cc" "python3"))
+              problems))
+      (dolist (tool '("git" "make" "cargo" "cc"))
+        (unless (executable-find tool)
+          (push (format "`%s' is not on `exec-path'" tool) problems))))
+    (dolist (tool '("python3" "tar"))
       (unless (executable-find tool)
         (push (format "`%s' is not on `exec-path'" tool) problems)))
     (unless (executable-find "kpsewhich")
@@ -852,18 +869,78 @@ README describes" flashtex--source-directory)
       (push "Python cannot load GTK 4 (PyGObject) or PyMuPDF" problems))
     (nreverse problems)))
 
+(defun flashtex--fetch (url)
+  "The body of URL as a unibyte string, or nil if it cannot be fetched."
+  (when-let* ((buffer (condition-case nil
+                          (url-retrieve-synchronously url t t 300)
+                        (file-error nil))))
+    (with-current-buffer buffer
+      (unwind-protect
+          (when (and (boundp 'url-http-response-status)
+                     (eql url-http-response-status 200))
+            (goto-char (point-min))
+            (when (re-search-forward "\r?\n\r?\n" nil t)
+              (string-to-unibyte (buffer-substring-no-properties (point) (point-max)))))
+        (kill-buffer)))))
+
+(defun flashtex--install-release ()
+  "Install the programs of the release for `flashtex-version'.
+Return nil when there is none for this version and architecture."
+  (let* ((base (format flashtex-release-url flashtex-version))
+         (asset (format "flashtex-%s-linux.tar.gz"
+                        (car (split-string system-configuration "-"))))
+         (sums (flashtex--fetch (concat base "SHA256SUMS")))
+         (sum (and sums (string-match (concat "^\\([0-9a-f]\\{64\\}\\)  "
+                                              (regexp-quote asset) "$")
+                                      sums)
+                   (match-string 1 sums))))
+    (when sum
+      (message "FlashTeX: downloading %s..." asset)
+      (let ((tarball (flashtex--fetch (concat base asset)))
+            (file (make-temp-file "flashtex-" nil ".tar.gz"))
+            (dir (expand-file-name flashtex-install-directory)))
+        (unless tarball
+          (user-error "FlashTeX: downloading %s%s failed" base asset))
+        (unless (equal (secure-hash 'sha256 tarball) sum)
+          (user-error "FlashTeX: %s does not match its SHA-256 in the release" asset))
+        (unwind-protect
+            (let ((coding-system-for-write 'binary))
+              (write-region tarball nil file nil 'silent)
+              (make-directory dir t)
+              (unless (eql 0 (call-process "tar" nil nil nil "-xzf" file "-C" dir))
+                (user-error "FlashTeX: unpacking %s into %s failed" asset dir)))
+          (delete-file file))
+        t))))
+
 ;;;###autoload
-(defun flashtex-install (&optional then)
-  "Build the engine host and install it and the viewer.
-Fetch FlashTeX's sources, apply flashtex.el's patches and build them in a
-compilation buffer, with the Makefile next to flashtex.el; install the
-results into `flashtex-install-directory'.  This takes a few minutes and
-needs git, make, cargo (a recent stable Rust) and a C compiler; the viewer
+(defun flashtex-install (&optional build then)
+  "Install the engine host and the viewer into `flashtex-install-directory'.
+Download them from flashtex.el's release for `flashtex-version' (see
+`flashtex-release-url'), checking their SHA-256.  Without a release for
+this version and architecture, or with a prefix argument BUILD, build
+them from source instead: fetch FlashTeX's sources, apply flashtex.el's
+patches and build them with the Makefile next to flashtex.el, in a
+compilation buffer.  Building takes a few minutes and needs git, make,
+cargo (a recent stable Rust) and a C compiler.  Either way the viewer
 needs Python with PyGObject (GTK 4) and PyMuPDF.  Call THEN, if non-nil,
 once the installation succeeded."
-  (interactive)
-  (when-let* ((problems (flashtex--install-problems)))
+  (interactive "P")
+  (when-let* ((problems (flashtex--install-problems nil)))
     (user-error "FlashTeX cannot be installed: %s" (string-join problems "; ")))
+  (if (and (not build) (flashtex--install-release))
+      (progn
+        (message "FlashTeX: installed version %s in %s" flashtex-version
+                 flashtex-install-directory)
+        (when then (funcall then)))
+    (unless build
+      (message "FlashTeX: no prebuilt programs for version %s on this system; building them"
+               flashtex-version))
+    (flashtex--install-from-source then)))
+
+(defun flashtex--install-from-source (then)
+  "Build and install the programs with the Makefile, then call THEN."
+  (when-let* ((problems (flashtex--install-problems t)))
+    (user-error "FlashTeX cannot be built: %s" (string-join problems "; ")))
   (let* ((dir (directory-file-name (expand-file-name flashtex-install-directory)))
          (default-directory flashtex--source-directory)
          (buffer (compilation-start
@@ -885,11 +962,10 @@ once the installation succeeded."
   "Offer to install the MISSING programs, then preview BUFFER."
   (let ((what (string-join missing " and ")))
     (if (and (not noninteractive)
-             (y-or-n-p (format "FlashTeX: %s not found.  Build and install it now (a few minutes)? "
-                               what)))
-        (flashtex-install (lambda ()
-                            (when (buffer-live-p buffer)
-                              (with-current-buffer buffer (flashtex-mode 1)))))
+             (y-or-n-p (format "FlashTeX: %s not found.  Install it now? " what)))
+        (flashtex-install nil (lambda ()
+                                (when (buffer-live-p buffer)
+                                  (with-current-buffer buffer (flashtex-mode 1)))))
       (message "FlashTeX: %s not found; `M-x flashtex-install' installs it" what))))
 
 ;;;; Minor mode
