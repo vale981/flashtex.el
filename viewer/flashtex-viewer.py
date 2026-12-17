@@ -196,6 +196,26 @@ STROKE_OPS = ("", "G", "", "RG", "K")
 REGULAR_NAME = re.compile(rb"[^!-~]|[#%()<>\[\]{}/]")
 
 
+PAGE_BOXES = {"media": "MediaBox", "crop": "CropBox", "bleed": "BleedBox",
+              "trim": "TrimBox", "art": "ArtBox"}
+
+
+def inherited_key(doc, xref, key):
+    """The value of ``key`` in a page object, inherited from the page tree
+    as PDF's inheritable attributes are; None if no ancestor has it."""
+    for _ in range(64):
+        kind, value = doc.xref_get_key(xref, key)
+        if kind != "null":
+            if kind == "xref":
+                return doc.xref_object(int(value.split()[0]), compressed=True)
+            return value
+        kind, parent = doc.xref_get_key(xref, "Parent")
+        if kind != "xref":
+            return None
+        xref = int(parent.split()[0])
+    return None
+
+
 def pdf_name(name):
     """``name`` as a PDF name object, escaping what a name cannot hold."""
     raw = REGULAR_NAME.sub(lambda m: b"#%02x" % m.group()[0], name.encode())
@@ -513,18 +533,54 @@ class DisplayList:
         self.images[info["id"]] = info
 
     def image_xref(self, iid):
-        """The Image XObject of image ``iid``, or None when it is not drawable."""
+        """The XObject of image ``iid``, or None when it is not drawable."""
         info = self.images.get(iid)
         if isinstance(info, int) or info is None:
             return info
         xref = None
-        if info.get("type") in ("png", "jpeg") and not info.get("rotate"):
-            try:
+        try:
+            if info.get("type") == "pdf":
+                xref = self.pdf_form(info)
+            elif info.get("type") in ("png", "jpeg", "jbig2") and not info.get("rotate"):
                 xref = self.scratch.insert_image(self.scratch.rect, filename=info["file"])
-            except Exception:
-                xref = None
+        except Exception as err:  # A file that went away or MuPDF cannot read.
+            print(f"flashtex-viewer: image {info.get('file')}: {err}", file=sys.stderr)
+            xref = None
         self.images[iid] = xref
         return xref
+
+    def pdf_form(self, info):
+        """A Form XObject drawing the page of a PDF image, as pdfTeX writes it.
+
+        Its space is the included page's own (the IMAGE item's matrix maps it
+        to the page); its box is the selected page box, and a page with a
+        /Rotate gets pdfTeX's /Matrix: the page turned clockwise about its
+        box, the turned box keeping its lower-left corner.
+        """
+        pno = info.get("page", 1) - 1
+        with pymupdf.open(info["file"]) as src:
+            xref = src[pno].xref
+            # The other boxes default to the crop box, and that to the media box.
+            crop = inherited_key(src, xref, "CropBox") or inherited_key(src, xref, "MediaBox")
+            box = inherited_key(src, xref, PAGE_BOXES.get(info.get("page_box"), "CropBox")) or crop
+            rotate = int(float(inherited_key(src, xref, "Rotate") or 0)) % 360
+            # Copy the page in, with its resources, and wrap its content.
+            self.doc.insert_pdf(src, from_page=pno, to_page=pno)
+        x0, y0, x1, y1 = (float(v) for v in box.strip("[]").split())
+        matrix = {0: (1, 0, 0, 1, 0, 0),
+                  90: (0, -1, 1, 0, x0 - y0, y0 + x1),
+                  180: (-1, 0, 0, -1, x0 + x1, y0 + y1),
+                  270: (0, 1, -1, 0, x0 + y1, y0 - x0)}[rotate]
+        copy = self.doc[-1]
+        content = copy.read_contents()
+        kind, resources = self.doc.xref_get_key(copy.xref, "Resources")
+        if kind == "null":
+            resources = "<< >>"
+        self.doc.delete_page(-1)
+        group = " /Group << /S /Transparency /K false /I false >>" if info.get("group") else ""
+        return self.new_object(
+            f"<< /Type /XObject /Subtype /Form /BBox [{x0} {y0} {x1} {y1}] "
+            f"/Matrix [{' '.join(map(str, matrix))}] /Resources {resources}{group} >>", content)
 
     def form(self, body):
         self.forms[U32.unpack_from(body, 0)[0]] = bytes(body)
