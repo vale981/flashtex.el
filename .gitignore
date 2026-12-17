@@ -1,0 +1,6 @@
+*.elc
+__pycache__/
+result
+result-*
+.direnv/
+build/
