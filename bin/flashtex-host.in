@@ -1,0 +1,14 @@
+#!/bin/sh
+# Runs the FlashTeX engine host installed by flashtex.el's Makefile.
+#
+# The engine has its own copy of kpathsea, which does not know where the
+# distribution keeps TeX Live's configuration.  Point it at the directories
+# the system's kpsewhich reads texmf.cnf and fmtutil.cnf from, unless
+# TEXMFCNF is set already.
+if [ -z "${TEXMFCNF:-}" ] && command -v kpsewhich >/dev/null 2>&1; then
+  TEXMFCNF=$(for f in $(kpsewhich -all texmf.cnf) $(kpsewhich -all fmtutil.cnf); do
+               dirname "$f"
+             done | awk '!seen[$0]++' | paste -sd: -)
+  export TEXMFCNF
+fi
+exec @LIBEXECDIR@/flashtex-host "$@"
