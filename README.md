@@ -1,0 +1,234 @@
+# flashtex.el
+
+Live pdfLaTeX preview for Emacs, built on the incremental
+[FlashTeX](https://github.com/flash-tex/flashtex) engine. As you type, the
+engine typesets only the pages your edit changes, and a native viewer draws
+each changed page as soon as the engine sends it: usually tens of
+milliseconds after the keystroke, whatever the length of the document.
+
+This is a third-party client. It is not part of FlashTeX and not affiliated
+with its authors.
+
+## How it works
+
+- `flashtex-mode` starts a FlashTeX engine host (`flashtex-host`) for the
+  document and sends it your unsaved edits as byte-level changes, not whole
+  files. The host keeps the document's state between compiles, restarts
+  typesetting just before the edit, and stops once its state matches the
+  previous run.
+- The host writes the edits it receives to disk, so it works on a private
+  copy of the project directory in `/tmp`. Your files are never touched.
+- The host streams each typeset page as a display list (glyphs, rules,
+  paths, images, with the source line of every glyph). `flashtex-viewer`
+  turns a page's display list into a one-page PDF in memory and renders it
+  with MuPDF right away. The compile's full PDF is only needed for pages the
+  display list cannot describe.
+- The source lines in the display lists give forward and inverse search,
+  as SyncTeX does, without a `.synctex` file.
+
+## Installation
+
+You need three things: the engine host (`flashtex-host`, FlashTeX's engine
+with the patches in `patches/`), the viewer (`flashtex-viewer`), and the
+Emacs package. Requirements: Linux, Emacs 30.1 or later, and TeX Live.
+
+### Without Nix
+
+Install the dependencies from your distribution:
+
+| | Packages |
+|---|---|
+| Debian 13, Ubuntu | `git build-essential rustup emacs texlive-latex-recommended texlive-latex-extra texlive-fonts-recommended python3-gi gir1.2-gtk-4.0 python3-fitz`, then `rustup default stable` |
+| Arch | `git base-devel rust emacs texlive-basic texlive-latex texlive-latexrecommended texlive-latexextra texlive-fontsrecommended python-gobject gtk4 python-pymupdf` |
+| Fedora | `git gcc gcc-c++ make cargo emacs texlive-scheme-medium python3-gobject gtk4 python3-pymupdf` |
+
+FlashTeX needs a recent stable Rust: Debian's and Ubuntu's `cargo` packages
+are too old, hence `rustup` there. Use the TeX Live packages your documents
+need; the engine reads TeX Live through the `kpsewhich` on your `PATH`. Then build and install the engine
+host and the viewer into `~/.local`:
+
+```sh
+git clone https://github.com/vale981/flashtex.el
+cd flashtex.el
+make            # fetches FlashTeX, applies patches/, builds the engine host
+make install    # or: make PREFIX=/usr/local install
+```
+
+`make` downloads FlashTeX's sources (a few hundred MB) and its Rust
+dependencies, and takes a few minutes. Make sure `~/.local/bin` is on your
+`PATH`, also for Emacs.
+
+Then install the Emacs package, with `package-vc`:
+
+```elisp
+(package-vc-install "https://github.com/vale981/flashtex.el")
+```
+
+with straight.el:
+
+```elisp
+(use-package flashtex
+  :straight (:host github :repo "vale981/flashtex.el"))
+```
+
+or by adding the checkout to your `load-path` and requiring `flashtex`.
+
+You can also skip `make`: when `flashtex-mode` cannot find the programs, it
+offers to build and install them, which `M-x flashtex-install` does too. It
+checks for the tools and Python modules first and says what is missing, then
+runs the Makefile in a compilation buffer and installs into
+`~/.emacs.d/flashtex/` (`flashtex-install-directory`), where flashtex.el
+looks when the programs are not on your `PATH`.
+
+`test/distrobox.sh debian|arch|fedora` runs all of this in a fresh
+[distrobox](https://distrobox.it) container and checks that edits reach the
+viewer.
+
+### With Nix
+
+The repository is a Nix flake. It provides:
+
+- `overlays.default`, with `flashtex-host` and `flashtex-viewer`;
+- `lib.emacsPackage`, which builds `flashtex.el` with your Emacs, so it is
+  byte- and native-compiled against it.
+
+With Home Manager, for example:
+
+```nix
+{ inputs, pkgs, ... }:
+let
+  flashtex = inputs.flashtex;
+  system = pkgs.stdenv.hostPlatform.system;
+in
+{
+  home.packages = [
+    # The engine reads TeX files through the TeX Live it is built with.
+    (flashtex.packages.${system}.flashtex-host.override {
+      texlive = pkgs.texliveFull;
+    })
+    flashtex.packages.${system}.flashtex-viewer
+  ];
+  programs.emacs.extraPackages = epkgs: [ (flashtex.lib.emacsPackage epkgs) ];
+}
+```
+
+## Usage
+
+`M-x flashtex-mode` in a LaTeX buffer starts the preview and opens the
+viewer. Other files of the same document (`\include`d chapters with
+`TeX-master` set) join the running preview when you open them, if you add
+`flashtex-attach` to `hack-local-variables-hook`:
+
+```elisp
+(use-package flashtex
+  :commands (flashtex-mode flashtex-attach)
+  :hook (hack-local-variables . flashtex-attach))
+```
+
+| Command or key | What it does |
+|---|---|
+| `C-c C-v` (`flashtex-forward-search`) | Show the text at point in the viewer and highlight its line |
+| Ctrl+click in the viewer | Go to the source of the text clicked |
+| `M-x flashtex-viewer` | Open the viewer again after closing it |
+| `M-x flashtex-show-log` | Show the last compile's errors and warnings |
+| `M-x flashtex-resync` | Copy the project again, after files you don't have open changed on disk |
+
+The mode line shows ⚡, with the number of errors when the last compile had
+some. The viewer's title shows the compile status.
+
+### The viewer
+
+The viewer scrolls continuously through the document and takes its keys,
+colors and recoloring from your `~/.config/zathura/zathurarc`: zathura's
+default keys, your `map` and `unmap` lines, and the options `default-bg`,
+`recolor`, `recolor-lightcolor`, `recolor-darkcolor`, `highlight-color`,
+`adjust-open`, `page-padding`, `scroll-step` and `zoom-step`. It understands
+the shortcut functions `navigate`, `goto`, `scroll`, `zoom`,
+`adjust_window`, `recolor` and `quit`.
+
+`c` cycles the crop: none, the ink of all pages (`margins`), or the text
+block alone (`body`), without running heads, page numbers and margin notes.
+All pages are cut to the same box, so the text size stays the same while
+scrolling.
+
+### Telling the preview apart
+
+The preview's copy of the project contains an empty `flashtex-preview.tex`,
+which exists nowhere else. A document or package can test for it to typeset
+something differently in the preview. This is worth doing for anything that
+writes positions to the `.aux` file and needs another pass to settle (margin
+comments drawn with `remember picture`, `zref-savepos`): every edit moves
+them, so the engine has to run several passes per keystroke. For example, to
+leave out review comments in the preview only:
+
+```latex
+\IfFileExists{flashtex-preview.tex}{\PassOptionsToPackage{final}{mycomments}}{}
+\usepackage{mycomments}
+```
+
+### Options
+
+| Option | Default | |
+|---|---|---|
+| `flashtex-crop` | `off` | The viewer's crop when it opens: `off`, `margins` or `body` |
+| `flashtex-follow-edits` | `t` | Keep the text at point in view while you type |
+| `flashtex-tikz-externalize` | `nil` | Let `\tikzexternalize` run. It needs shell escape, which the preview does not allow, so by default TikZ pictures are typeset in place |
+| `flashtex-external-tools` | `"auto"` | Run bibtex, biber and makeindex when the document needs them |
+| `flashtex-delay` | `0` | Seconds to wait after a change before compiling |
+| `flashtex-excluded-directories` | `.git` and others | Directories left out of the project copy |
+| `flashtex-host-program`, `flashtex-viewer-program` | | The executables |
+
+`*flashtex-stats*` logs one line per compile: the time from your keystroke
+to the edited page on screen, the viewer's drawing time, the engine's time,
+and where the engine restarted and converged.
+
+## The engine patches
+
+`patches/flashtex-older-rust.patch` replaces a Rust library function that is
+only stable in recent Rust releases (`isolate_lowest_one`) with the
+equivalent `x & x.wrapping_neg()`, so distribution Rust packages can build
+the engine.
+
+`patches/flashtex-microtype-convergence.patch` lets documents that use
+microtype converge after an edit. Without it, every keystroke re-typesets the
+rest of the document.
+
+- Character protrusion leaves stale pointers in scratch variables
+  (`last_leftmost_char`, `last_rightmost_char`, `hlist_stack`) that the
+  convergence test compared. The patch leaves them out of the comparison.
+  This part changes no output and is meant to go upstream.
+- Font expansion changes which characters each expanded font instance has
+  used, from one run to the next. The patch merges those sets instead of
+  requiring them to grow. The preview's PDF may then embed a few glyphs it
+  no longer draws, and is no longer byte-identical to a scratch compile,
+  which FlashTeX's own tests require. That is why this part is not
+  upstream.
+
+## Limitations
+
+- pdfLaTeX only. FlashTeX's XeTeX host is not packaged here.
+- Shell escape is off in the preview.
+- Some documents still fail to converge on some edits: an edit then
+  re-typesets every later page. The edited page still arrives first.
+- Linux only so far.
+
+## Acknowledgements
+
+- [TeXpresso](https://github.com/let-def/texpresso) by Frédéric Bour, the
+  incremental TeX preview this package grew out of and replaces in my setup.
+- [Doppio TeXPresso](https://github.com/PhotonYan/Doppio-TeXPresso), the VS
+  Code extension (itself based on Dominik Peters's
+  [TeXpresso extension](https://github.com/DominikPeters/texpresso-vscode))
+  that showed how to drive FlashTeX's engine host as a live preview, and
+  started this project.
+- [FlashTeX](https://github.com/flash-tex/flashtex), whose engine does the
+  typesetting, and whose documented display-list protocol made a client in
+  Emacs possible.
+
+This package, including the viewer and the engine patch, was developed with
+[Claude](https://claude.ai), an AI model by Anthropic, in Claude Code.
+
+## License
+
+GPL-3.0-or-later. FlashTeX's engine, which the patch in `patches/` modifies,
+is GPL-2.0-or-later.
