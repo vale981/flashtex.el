@@ -200,18 +200,27 @@ only stable in recent Rust releases (`isolate_lowest_one`) with the
 equivalent `x & x.wrapping_neg()`, so distribution Rust packages can build
 the engine.
 
-`patches/flashtex-microtype-convergence.patch` lets documents that use
-microtype converge after an edit. Without it, every keystroke re-typesets the
-rest of the document.
+`patches/flashtex-convergence.patch` lets more edits converge: the engine
+stops once its state matches the previous run's, instead of re-typesetting
+the rest of the document.
 
-- Character protrusion leaves stale pointers in scratch variables
-  (`last_leftmost_char`, `last_rightmost_char`, `hlist_stack`) that the
-  convergence test compared. The patch leaves them out of the comparison.
-  This part changes no output and is meant to go upstream.
-- Font expansion changes which characters each expanded font instance has
-  used, from one run to the next. The patch merges those sets instead of
-  requiring them to grow. The preview's PDF may then embed a few glyphs it
-  no longer draws, and is no longer byte-identical to a scratch compile,
+- Scratch variables that pdfTeX sets before every use held stale values
+  that the convergence test compared: character protrusion's
+  (`last_leftmost_char`, `last_rightmost_char`, `hlist_stack`) and the
+  glue pointer `g` of page output. The patch leaves them out of the
+  comparison. This part changes no output and is meant to go upstream.
+- An image that is read but not written yet (a figure in a float that has
+  not been placed) made every later state differ. The patch compares such
+  images by their entries and their files' content hashes, as a restored
+  checkpoint already treats them. This changes no output.
+- Font expansion creates a font instance for each expansion ratio when a
+  line first needs it, so an edit that changes a line's ratio changed the
+  fonts of the rest of the document. The patch creates all ratios of a
+  font when microtype sets it up, initializes them together with the font
+  for PDF output, and merges the sets of characters each instance has used
+  instead of requiring them to grow. The PDF looks the same, but its font
+  numbering differs from pdfTeX's, and it may embed a few glyphs it no
+  longer draws. It is then no longer byte-identical to a scratch compile,
   which FlashTeX's own tests require. That is why this part is not
   upstream.
 

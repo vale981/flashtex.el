@@ -1,0 +1,189 @@
+diff --git a/crates/flashtex-engine/src/generated/body_4.rs b/crates/flashtex-engine/src/generated/body_4.rs
+index ee6e3ab..b28a9e3 100644
+--- a/crates/flashtex-engine/src/generated/body_4.rs
++++ b/crates/flashtex-engine/src/generated/body_4.rs
+@@ -139,8 +139,35 @@ impl Globals {
+     /// define only one font resource. The array `pdf_font_num` holds the object
+     /// number of font resource. A negative value of an entry of `pdf_font_num`
+     /// indicates that the corresponding font shares the font resource with the font.
++    // Not pdfTeX's: with a font, its auto-expanded instances, which share
++    // its font object, so whether an instance is initialized depends on
++    // where the font is first used, not on where an edit makes a line use
++    // the instance (the incremental compile's convergence; the instance's
++    // font type, which its first character sets, too). An instance
++    // with no characters used adds nothing to the PDF ("Output fonts
++    // definition" merges only the characters marked).
++    pub fn pdf_init_font(&mut self, f: internal_font_number) {
++        self.pdf_init_font_alone(f);
++        let mut k = self.pdf_font_elink[crate::ix::U((f) as usize)];
++        while k != null_font {
++            if !self.font_used[crate::ix::U((k) as usize)]
++                && self.pdf_font_auto_expand[crate::ix::U((k) as usize)]
++                && self.pdf_font_blink[crate::ix::U((k) as usize)] == f
++            {
++                // (as `output_one_char` does before the first character)
++                if self.pdf_font_type[crate::ix::U((k) as usize)] == new_font_type {
++                    self.do_vf(k);
++                }
++                if self.pdf_font_type[crate::ix::U((k) as usize)] != virtual_font_type {
++                    self.pdf_init_font_alone(k);
++                }
++            }
++            k = self.pdf_font_elink[crate::ix::U((k) as usize)];
++        }
++    }
++
+     // §693
+-    pub fn pdf_init_font(&mut self, mut f: internal_font_number) {
++    pub fn pdf_init_font_alone(&mut self, mut f: internal_font_number) {
+         let mut k: internal_font_number = 0; // §693
+         let mut b: internal_font_number = 0; // §693
+         let mut i: i32 = 0; // §693
+@@ -1943,6 +1970,27 @@ impl Globals {
+         if (shrink_limit > 0i32) {
+             { let __v660 = self.get_expand_font(f, (shrink_limit).wrapping_neg()); self.pdf_font_shrink[crate::ix::U((f) as usize)] = __v660; }
+         }
++        // Not pdfTeX's: every ratio between the limits now, not when a line
++        // first needs it, so the font numbers and the font memory do not
++        // depend on where an edit makes a line use a new ratio (the
++        // incremental compile's convergence; the instances not used are
++        // never written). Only auto-expanded fonts (no TFM file to load
++        // for each), and only while that leaves half the font numbers free.
++        if auto_expand && font_step > 0i32 {
++            let n = (stretch_limit.max(0) + shrink_limit.max(0)) / font_step;
++            if self.font_ptr + n < font_max / 2 {
++                let mut e = font_step;
++                while e < stretch_limit {
++                    self.get_expand_font(f, e);
++                    e += font_step;
++                }
++                e = font_step;
++                while e < shrink_limit {
++                    self.get_expand_font(f, e.wrapping_neg());
++                    e += font_step;
++                }
++            }
++        }
+         if (expand_ratio != 0i32) {
+             self.pdf_font_expand_ratio[crate::ix::U((f) as usize)] = expand_ratio;
+         }
+diff --git a/crates/flashtex-engine/src/incr.rs b/crates/flashtex-engine/src/incr.rs
+index 707dfda..3d4103a 100644
+--- a/crates/flashtex-engine/src/incr.rs
++++ b/crates/flashtex-engine/src/incr.rs
+@@ -1897,12 +1897,15 @@ fn same_words_inner(
+     // them to the old run's checkpoints from the convergence point on and
+     // to the live state (`Arena::or_from`), so that every later restore
+     // and test sees the sets as they are for the document now. A set that
+-    // lost a character (the only use of a glyph deleted) does not converge.
++    // lost a character (the only use of a glyph deleted, or, with font
++    // expansion, a line set in another expanded instance) keeps it too: the
++    // preview's subset then holds a glyph it does not draw, where requiring
++    // equal sets kept documents with expansion from ever converging.
+     char_or.clear();
+     let words: Vec<_> = words
+         .into_iter()
+         .filter(|w| {
+-            if w.region == "pdf_char_used" && w.new & w.old == w.old {
++            if w.region == "pdf_char_used" {
+                 char_or.push((w.off, w.new & !w.old));
+                 false
+             } else {
+@@ -3033,6 +3036,12 @@ fn iso_covers(g: &Globals, w: &crate::statediff::WordDiff) -> bool {
+                     | "sa_root"
+                     | "if_stack"
+                     | "pdf_link_stack"
++                    // pointers only within one command (`crate::iso`'s
++                    // `plain_data`): `find_protchar_left` and `_right` fill
++                    // `hlist_stack` from level 0, a virtual font's character
++                    // `vf_stack`
++                    | "hlist_stack"
++                    | "vf_stack"
+                     // the intrinsics' recordings: their live words, with
+                     // the token lists they point at (`Iso::intrinsics`)
+                     | "intr_data"
+diff --git a/crates/flashtex-engine/src/iso.rs b/crates/flashtex-engine/src/iso.rs
+index d44f5fb..992e025 100644
+--- a/crates/flashtex-engine/src/iso.rs
++++ b/crates/flashtex-engine/src/iso.rs
+@@ -2205,6 +2205,16 @@ const DEAD_SCALARS: &[&str] = &[
+     "ff",
+     "last_tokens_string",
+     "tmp_w",
++    // pdftex.web `char_pw`: the protruding character it last looked up,
++    // read only right after a `left_pw`/`right_pw` call in the same
++    // procedure (`try_break`'s marginal kern variations, the margin kerns
++    // of `post_line_break`); a stale node pointer between commands
++    "last_leftmost_char",
++    "last_rightmost_char",
++    // tex.web §619: the glue specification `hlist_out` and `vlist_out`
++    // (and pdfTeX's `pdf_hlist_out`, `pdf_vlist_out`, e-TeX's `reverse`)
++    // set from `glue_ptr(p)` in every glue case before reading it
++    "g",
+ ];
+ 
+ impl<O: Space, N: Space> Iso<'_, O, N> {
+diff --git a/crates/flashtex-engine/src/pdftex/images.rs b/crates/flashtex-engine/src/pdftex/images.rs
+index bb5138d..9e94476 100644
+--- a/crates/flashtex-engine/src/pdftex/images.rs
++++ b/crates/flashtex-engine/src/pdftex/images.rs
+@@ -970,19 +970,28 @@ impl State {
+     }
+ 
+     /// The same image table (`CState::same_as`), for two copies that are
+-    /// not the same one: an image read, written or deleted after the
+-    /// restart point makes a convergence test fail (a missed convergence,
+-    /// never a wrong one), since the open handles have no value to compare
+-    /// -- but for two tables that hold none ([`State::settled`]), equal in
+-    /// every field the codec carries (lane COLD-OPEN: a persisted S₁'s
+-    /// table and the fill's from S₀, `host::s1`).
++    /// not the same one: equal in every field the codec carries (lane
++    /// COLD-OPEN: a persisted S₁'s table and the fill's from S₀,
++    /// `host::s1`). An image read and not written yet (a figure in a
++    /// float still held) compares by its entry as well: a copy opens the
++    /// file again when the image is written (the PNG and included-PDF
++    /// handles, a JPEG's bytes with its read position in the codec), as a
++    /// restored checkpoint's copy does, and the entry's content hash ties
++    /// it to the file's content. A JBIG2 file's pending pages, a table not
++    /// verified against its files yet and an image without a hash do not
++    /// compare (a missed convergence, never a wrong one).
+     pub fn same_as(&self, o: &State) -> bool {
+         fn enc_of(x: &State) -> Vec<u8> {
+             let mut w = vec![];
+             crate::persist::Codec::enc(x, &mut w);
+             w
+         }
+-        self.settled().is_ok() && o.settled().is_ok() && enc_of(self) == enc_of(o)
++        let comparable = |s: &State| {
++            s.jbig2.is_empty()
++                && s.pending.is_none()
++                && s.images.iter().all(|e| e.written || e.hash.is_some())
++        };
++        comparable(self) && comparable(o) && enc_of(self) == enc_of(o)
+     }
+ 
+     /// Whether the table holds nothing but what its codec carries: every
+@@ -1248,11 +1257,9 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&d);
+     }
+ 
+-    /// Lane COLD-OPEN (`host::s1`): two copies of a table are the same only
+-    /// when neither needs a reader again (every image written, no included
+-    /// PDF open, no JBIG2 file pending) and every field the codec carries
+-    /// is equal; a table with an image read and not written is never the
+-    /// same as another copy, as before.
++    /// Lane COLD-OPEN (`host::s1`): two copies of a table are the same
++    /// when every field the codec carries is equal, also with an image
++    /// read and not written.
+     #[test]
+     fn settled_tables_compare_by_content() {
+         let mut a = table(b"./a.pdf", [1, 2]);
+@@ -1261,7 +1268,7 @@ mod tests {
+         a.images.remove(2);
+         a.images[0].data = ImageData::None;
+         assert!(a.settled().is_err(), "unwritten images are not settled");
+-        assert!(!a.same_as(&a.clone()));
++        assert!(a.same_as(&a.clone()));
+         for e in a.images.iter_mut() {
+             e.written = true;
+         }
