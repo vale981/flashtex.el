@@ -1,8 +1,8 @@
 # flashtex.el
 
 Live pdfLaTeX preview for Emacs, built on the incremental
-[FlashTeX](https://github.com/flash-tex/flashtex) engine. As you type, the
-engine typesets only the pages your edit changes, and a native viewer draws
+[FlashTeX](https://github.com/flash-tex/flashtex) engine. While typing, the
+engine typesets only the pages an edit changes, and a native viewer draws
 each changed page as soon as the engine sends it: usually tens of
 milliseconds after the keystroke, whatever the length of the document.
 
@@ -12,12 +12,13 @@ with its authors.
 ## How it works
 
 - `flashtex-mode` starts a FlashTeX engine host (`flashtex-host`) for the
-  document and sends it your unsaved edits as byte-level changes, not whole
+  document and sends it the buffer's unsaved edits as byte-level changes, not whole
   files. The host keeps the document's state between compiles, restarts
   typesetting just before the edit, and stops once its state matches the
   previous run.
 - The host writes the edits it receives to disk, so it works on a private
-  copy of the project directory in `/tmp`. Your files are never touched.
+  copy of the project directory in `/tmp`. The original files are never
+  touched.
 - The host streams each typeset page as a display list (glyphs, rules,
   paths, images, with the source line of every glyph). `flashtex-viewer`
   turns a page's display list into a one-page PDF in memory and renders it
@@ -28,13 +29,14 @@ with its authors.
 
 ## Installation
 
-You need three things: the engine host (`flashtex-host`, FlashTeX's engine
-with the patches in `patches/`), the viewer (`flashtex-viewer`), and the
-Emacs package. Requirements: Linux, Emacs 30.1 or later, and TeX Live.
+The preview consists of three parts: the engine host (`flashtex-host`,
+FlashTeX's engine with the patches in `patches/`), the viewer
+(`flashtex-viewer`), and the Emacs package. Requirements: Linux, Emacs 30.1
+or later, and TeX Live.
 
 ### Without Nix
 
-Install the dependencies from your distribution:
+The dependencies, by distribution:
 
 | | Packages |
 |---|---|
@@ -43,9 +45,10 @@ Install the dependencies from your distribution:
 | Fedora | `git gcc gcc-c++ make cargo emacs texlive-scheme-medium python3-gobject gtk4 python3-pymupdf` |
 
 FlashTeX needs a recent stable Rust: Debian's and Ubuntu's `cargo` packages
-are too old, hence `rustup` there. Use the TeX Live packages your documents
-need; the engine reads TeX Live through the `kpsewhich` on your `PATH`. Then build and install the engine
-host and the viewer into `~/.local`:
+are too old, hence `rustup` there. The TeX Live packages listed are a
+minimum; documents may need more. The engine reads TeX Live through the
+`kpsewhich` on `PATH`. The engine host and the viewer are built and
+installed into `~/.local` with:
 
 ```sh
 git clone https://github.com/vale981/flashtex.el
@@ -55,10 +58,10 @@ make install    # or: make PREFIX=/usr/local install
 ```
 
 `make` downloads FlashTeX's sources (a few hundred MB) and its Rust
-dependencies, and takes a few minutes. Make sure `~/.local/bin` is on your
-`PATH`, also for Emacs.
+dependencies, and takes a few minutes. `~/.local/bin` has to be on `PATH`,
+also for Emacs.
 
-Then install the Emacs package, with `package-vc`:
+The Emacs package installs with `package-vc`:
 
 ```elisp
 (package-vc-install "https://github.com/vale981/flashtex.el")
@@ -71,14 +74,14 @@ with straight.el:
   :straight (:host github :repo "vale981/flashtex.el"))
 ```
 
-or by adding the checkout to your `load-path` and requiring `flashtex`.
+or from the checkout, added to `load-path`, with `(require 'flashtex)`.
 
-You can also skip `make`: when `flashtex-mode` cannot find the programs, it
-offers to build and install them, which `M-x flashtex-install` does too. It
-checks for the tools and Python modules first and says what is missing, then
-runs the Makefile in a compilation buffer and installs into
+The same build also runs from Emacs: when `flashtex-mode` cannot find the
+programs, it offers to build and install them, as `M-x flashtex-install`
+does. It checks for the tools and Python modules first and says what is
+missing, then runs the Makefile in a compilation buffer and installs into
 `~/.emacs.d/flashtex/` (`flashtex-install-directory`), where flashtex.el
-looks when the programs are not on your `PATH`.
+looks when the programs are not on `PATH`.
 
 `test/distrobox.sh debian|arch|fedora` runs all of this in a fresh
 [distrobox](https://distrobox.it) container and checks that edits reach the
@@ -89,8 +92,8 @@ viewer.
 The repository is a Nix flake. It provides:
 
 - `overlays.default`, with `flashtex-host` and `flashtex-viewer`;
-- `lib.emacsPackage`, which builds `flashtex.el` with your Emacs, so it is
-  byte- and native-compiled against it.
+- `lib.emacsPackage`, which builds `flashtex.el` with a given Emacs, so it
+  is byte- and native-compiled against it.
 
 With Home Manager, for example:
 
@@ -116,8 +119,8 @@ in
 
 `M-x flashtex-mode` in a LaTeX buffer starts the preview and opens the
 viewer. Other files of the same document (`\include`d chapters with
-`TeX-master` set) join the running preview when you open them, if you add
-`flashtex-attach` to `hack-local-variables-hook`:
+`TeX-master` set) join the running preview when they are opened, with
+`flashtex-attach` on `hack-local-variables-hook`:
 
 ```elisp
 (use-package flashtex
@@ -131,7 +134,7 @@ viewer. Other files of the same document (`\include`d chapters with
 | Ctrl+click in the viewer | Go to the source of the text clicked |
 | `M-x flashtex-viewer` | Open the viewer again after closing it |
 | `M-x flashtex-show-log` | Show the last compile's errors and warnings |
-| `M-x flashtex-resync` | Copy the project again, after files you don't have open changed on disk |
+| `M-x flashtex-resync` | Copy the project again, after files not open in Emacs changed on disk |
 
 The mode line shows ⚡, with the number of errors when the last compile had
 some. The viewer's title shows the compile status.
@@ -139,8 +142,8 @@ some. The viewer's title shows the compile status.
 ### The viewer
 
 The viewer scrolls continuously through the document and takes its keys,
-colors and recoloring from your `~/.config/zathura/zathurarc`: zathura's
-default keys, your `map` and `unmap` lines, and the options `default-bg`,
+colors and recoloring from `~/.config/zathura/zathurarc`: zathura's
+default keys, the `map` and `unmap` lines, and the options `default-bg`,
 `recolor`, `recolor-lightcolor`, `recolor-darkcolor`, `highlight-color`,
 `adjust-open`, `page-padding`, `scroll-step` and `zoom-step`. It understands
 the shortcut functions `navigate`, `goto`, `scroll`, `zoom`,
@@ -171,14 +174,14 @@ leave out review comments in the preview only:
 | Option | Default | |
 |---|---|---|
 | `flashtex-crop` | `off` | The viewer's crop when it opens: `off`, `margins` or `body` |
-| `flashtex-follow-edits` | `t` | Keep the text at point in view while you type |
+| `flashtex-follow-edits` | `t` | Keep the text at point in view while typing |
 | `flashtex-tikz-externalize` | `nil` | Let `\tikzexternalize` run. It needs shell escape, which the preview does not allow, so by default TikZ pictures are typeset in place |
 | `flashtex-external-tools` | `"auto"` | Run bibtex, biber and makeindex when the document needs them |
 | `flashtex-delay` | `0` | Seconds to wait after a change before compiling |
 | `flashtex-excluded-directories` | `.git` and others | Directories left out of the project copy |
 | `flashtex-host-program`, `flashtex-viewer-program` | | The executables |
 
-`*flashtex-stats*` logs one line per compile: the time from your keystroke
+`*flashtex-stats*` logs one line per compile: the time from the keystroke
 to the edited page on screen, the viewer's drawing time, the engine's time,
 and where the engine restarted and converged.
 
@@ -215,7 +218,7 @@ rest of the document.
 ## Acknowledgements
 
 - [TeXpresso](https://github.com/let-def/texpresso) by Frédéric Bour, the
-  incremental TeX preview this package grew out of and replaces in my setup.
+  incremental TeX preview this package grew out of.
 - [Doppio TeXPresso](https://github.com/PhotonYan/Doppio-TeXPresso), the VS
   Code extension (itself based on Dominik Peters's
   [TeXpresso extension](https://github.com/DominikPeters/texpresso-vscode))
