@@ -19,6 +19,9 @@ The JSON messages:
 ``focus`` is a rectangle ``[x0, y0, x1, y1]`` of the page (points from its
 top-left corner) to scroll into view; ``mark`` one to also highlight.
 
+With ``--render``, it opens no window and draws parts of pages for Emacs
+instead (:class:`Renderer`).
+
 The viewer writes ``{"page": i}`` to stdout when the user turns a page,
 ``{"click": [i, x, y]}`` when the user Ctrl+clicks a point of page ``i``, and
 ``{"shown": i, "ms": t}`` when it has drawn new content of page ``i`` in
@@ -28,6 +31,7 @@ Keys, colours and recolouring follow the user's ``zathurarc`` and the
 viewer's own ``viewerrc`` (:func:`read_config`).
 """
 
+import base64
 import bisect
 import fcntl
 import json
@@ -504,6 +508,7 @@ class DisplayList:
         self.form_xrefs = {}  # (id, body) -> xref
         self.pages = {}  # index -> [hash, body, seq, page number or None]
         self.page_numbers = {}  # index -> (page number, contents xref)
+        self.excerpt_page = None  # (page number, contents xref)
 
     def new_object(self, text, stream=None):
         xref = self.doc.get_new_xref()
@@ -644,25 +649,48 @@ class DisplayList:
             built = self.content(record[1])
             if not built:
                 return None
-            stream, resources = built
-            box = struct.unpack_from("<4d", record[1], 56)
             if index not in self.page_numbers:
-                self.doc.new_page()
-                self.page_numbers[index] = (self.doc.page_count - 1, self.new_object("<< >>", b""))
-            pno, contents = self.page_numbers[index]
-            self.doc.update_stream(contents, stream)
-            xref = self.doc.page_xref(pno)
-            self.doc.xref_set_key(xref, "MediaBox", f"[{' '.join(map(str, box))}]")
-            self.doc.xref_set_key(xref, "Contents", f"{contents} 0 R")
-            self.doc.xref_set_key(xref, "Resources", resources)
-            record[3] = pno
+                self.page_numbers[index] = self.new_page()
+            self.fill(self.page_numbers[index], record[1], built)
+            record[3] = self.page_numbers[index][0]
         return record[3]
 
-    def content(self, body):
+    def excerpt(self, index, keep):
+        """A page of ``self.doc`` drawing only the items of page ``index``
+        whose places in its item list are in ``keep``, or None."""
+        record = self.pages.get(index)
+        built = record and self.content(record[1], keep)
+        if not built:
+            return None
+        if self.excerpt_page is None:
+            self.excerpt_page = self.new_page()
+        self.fill(self.excerpt_page, record[1], built)
+        return self.doc[self.excerpt_page[0]]
+
+    def new_page(self):
+        """A new page of ``self.doc`` and its contents stream, to fill."""
+        self.doc.new_page()
+        return self.doc.page_count - 1, self.new_object("<< >>", b"")
+
+    def fill(self, page, body, built):
+        """Give ``page`` the box of the PAGE ``body`` and the stream and
+        resources ``built``."""
+        pno, contents = page
+        stream, resources = built
+        box = struct.unpack_from("<4d", body, 56)
+        self.doc.update_stream(contents, stream)
+        xref = self.doc.page_xref(pno)
+        self.doc.xref_set_key(xref, "MediaBox", f"[{' '.join(map(str, box))}]")
+        self.doc.xref_set_key(xref, "Contents", f"{contents} 0 R")
+        self.doc.xref_set_key(xref, "Resources", resources)
+
+    def content(self, body, keep=None):
         """The content stream and resources drawing a PAGE or FORM body.
 
-        None when the stream uses something the translation does not draw
-        (the engine's INCOMPLETE flag, a font without a drawable program, an
+        With ``keep``, only the glyphs, rules, paths, images and forms whose
+        places in the item list (counted from 0) it holds are drawn.  None
+        when the stream uses something the translation does not draw (the
+        engine's INCOMPLETE flag, a font without a drawable program, an
         included PDF) or a form that has not arrived yet.
         """
         _, flags, box, sections = parse_stream(body)
@@ -683,13 +711,22 @@ class DisplayList:
         out, fonts, xobjects = [], {}, {}
         in_text, font, glyph_matrix, combined = False, None, (1.0, 0.0, 0.0, 1.0), None
         n_glyph = n_rule = 0
-        i, n = 0, len(items)
+        i, n, place = 0, len(items), -1
         while i < n:
             op = items[i]
             i += 1
+            place += 1
+            drop = keep is not None and place not in keep
             if op == 1:
                 fid, code, x, y = GLYPH.unpack_from(items, i)
                 i += 14
+                if origins:
+                    gx, gy = origins[2 * n_glyph], origins[2 * n_glyph + 1]
+                else:
+                    gx, gy = x / SP_PER_BP, height - y / SP_PER_BP
+                n_glyph += 1
+                if drop:
+                    continue
                 if fid != font or combined is None:
                     entry = self.fonts.get(fid)
                     if entry is None:
@@ -705,11 +742,6 @@ class DisplayList:
                         p, q, r, s = entry[1]
                         a, b, c, d = p * a + q * c, p * b + q * d, r * a + s * c, r * b + s * d
                     combined = f"{a:.6f} {b:.6f} {c:.6f} {d:.6f}"
-                if origins:
-                    gx, gy = origins[2 * n_glyph], origins[2 * n_glyph + 1]
-                else:
-                    gx, gy = x / SP_PER_BP, height - y / SP_PER_BP
-                n_glyph += 1
                 if not in_text:
                     out.append("BT")
                     in_text = True
@@ -734,6 +766,8 @@ class DisplayList:
                 out.append(f"{items[i]} Tr")
             elif op == 14:
                 return None
+            elif drop and op in (2, 3, 5, 6):
+                n_rule += op == 2
             else:
                 if in_text:
                     out.append("ET")
@@ -1461,5 +1495,103 @@ class Viewer(Gtk.Application):
             self.view.go(msg)
 
 
+class Renderer:
+    """``--render``: parts of pages as images, for the previews in Emacs's
+    buffers, without a window.
+
+    It reads the viewer's input, and answers ``{"render": id, "page": i,
+    "rows": [{"items": [k, ...], "baseline": y}, ...], "scale": s, "fg": c,
+    "bg": c}`` with a line ``{"rendered": id, "png": data, "ascent": a}``:
+    the ink of the items of page ``i`` at places ``k`` of its item list, ``s``
+    pixels per point, in colour ``c`` on ``c``, as base64 PNG data.  The rows
+    are set side by side, their baselines ``y`` (points below the page's
+    top) on one line, as a formula that TeX broke across lines reads in one
+    line; ``a`` is the percentage of the image above that line.  A single
+    row may have no baseline, and the image then no ascent.
+    ``{"rendered": id, "error": text}`` when the display list cannot draw
+    them.
+    """
+
+    def __init__(self):
+        self.dl = DisplayList()
+        self.seq = 0
+
+    def frame(self, kind, body):
+        self.seq += 1
+        if kind == 0x42:
+            if not json.loads(bytes(body)).get("keep"):
+                self.dl.reset()
+        elif kind == 0x43:
+            self.dl.font(body)
+        elif kind == 0x44:
+            self.dl.image(body)
+        elif kind == 0x45:
+            self.dl.page(body, self.seq)
+        elif kind == 0x46:
+            self.dl.form(body)
+
+    def render(self, msg):
+        reply = {"rendered": msg["render"]}
+        scale, gap = msg["scale"], 3.0
+        parts = []  # (pixmap, points above the baseline)
+        for row in msg["rows"]:
+            page = self.dl.excerpt(msg["page"], set(row["items"]))
+            boxes = page and [pymupdf.Rect(r) for kind, r in page.get_bboxlog()
+                              if kind != "ignore-text"]
+            if not boxes:
+                reply["error"] = "the display list cannot draw this"
+                return reply
+            ink = boxes[0]
+            for box in boxes[1:]:
+                ink |= box
+            ink = pymupdf.Rect(ink.x0 - 1, ink.y0 - 1, ink.x1 + 1, ink.y1 + 1)
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=ink, alpha=False)
+            baseline = row.get("baseline")
+            parts.append((pix, None if baseline is None else baseline - ink.y0))
+        if len(parts) == 1:
+            pix, above = parts[0]
+            height = pix.height
+        else:
+            # Pixel rows above and below the common baseline.
+            above = max(round(a * scale) for _, a in parts)
+            below = max(p.height - round(a * scale) for p, a in parts)
+            height = above + below
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(
+                0, 0, sum(p.width for p, _ in parts) + round(gap * scale) * (len(parts) - 1),
+                height), False)
+            pix.clear_with(255)
+            x = 0
+            for part, a in parts:
+                part.set_origin(x, above - round(a * scale))
+                pix.copy(part, part.irect)
+                x += part.width + round(gap * scale)
+            above /= scale
+        pix.tint_with(rgb_int(color(msg.get("fg"), "black")), rgb_int(color(msg.get("bg"), "white")))
+        reply["png"] = base64.b64encode(pix.tobytes("png")).decode("ascii")
+        if above is not None:
+            reply["ascent"] = max(0, min(100, round(100 * above * scale / height)))
+        return reply
+
+    def run(self):
+        try:
+            fcntl.fcntl(0, fcntl.F_SETPIPE_SZ, 1 << 20)
+        except OSError:
+            pass
+        stdin = sys.stdin.buffer
+        while len(head := stdin.read(5)) == 5:
+            body = stdin.read(U32.unpack_from(head)[0] - 1)
+            try:
+                if head[4] == 0:
+                    msg = json.loads(body)
+                    if "render" in msg:
+                        print(json.dumps(self.render(msg)), flush=True)
+                else:
+                    self.frame(head[4], body)
+            except Exception:
+                traceback.print_exc()
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--render"]:
+        sys.exit(Renderer().run())
     sys.exit(Viewer().run([sys.argv[0]]))

@@ -33,7 +33,8 @@
 ;; as soon as it arrives, without waiting for the compile's PDF.  The
 ;; viewer takes its keys and colours from the user's zathurarc and its
 ;; own ~/.config/flashtex/viewerrc, and searches the text with / and ?.
-;; The frames' source spans give forward and inverse search.
+;; The frames' source spans give forward and inverse search, and let
+;; `flashtex-preview-mode' show the formulas of a buffer typeset in place.
 ;;
 ;; The host writes the buffers it is sent to disk before compiling, so it
 ;; works on a private copy of the project directory, never on the original.
@@ -43,6 +44,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'color)
 (require 'compile)
 (require 'seq)
 (require 'url)
@@ -99,6 +101,9 @@ default the preview typesets TikZ pictures in place."
   diagnostics (errors 0) status viewer (viewer-output "")
   (pages (make-hash-table)) (files (make-hash-table)) (spans (make-hash-table))
   last-buffer
+  ;; The process drawing the previews in the buffers, and the overlays
+  ;; waiting for its images, by request id.
+  renderer (renderer-output "") (renders (make-hash-table)) (render-id 0)
   ;; The first change not yet compiled, the one the running compile carries,
   ;; and the latest measure of it reaching the screen: (ms . render ms).
   key-time compile-key-time shown
@@ -107,6 +112,7 @@ default the preview typesets TikZ pictures in place."
   running (reached -1) hold-page)
 
 (declare-function TeX-master-file "ext:tex")
+(declare-function font-info "font.c" (name &optional frame))
 
 (defvar flashtex--sessions (make-hash-table :test #'equal)
   "Running sessions, keyed by absolute main file name.")
@@ -296,8 +302,9 @@ points into it stay valid."
   (when (process-live-p (flashtex--session-host s))
     (delete-process (flashtex--session-host s)))
   (kill-buffer (flashtex--session-input s))
-  (when (process-live-p (flashtex--session-viewer s))
-    (delete-process (flashtex--session-viewer s)))
+  (dolist (proc (list (flashtex--session-viewer s) (flashtex--session-renderer s)))
+    (when (process-live-p proc)
+      (delete-process proc)))
   (delete-directory (flashtex--session-dir s) t))
 
 (defun flashtex--stop-all ()
@@ -474,7 +481,7 @@ Follow-up compiles after bibtex or makeindex start without a COMPILE."
         (when (= (flashtex--u32-of body offset) 3)
           (setq items (substring body (+ offset 8) (+ offset 8 len))))
         (setq offset (+ offset 8 len))))
-    (puthash index (cons items nil) (flashtex--session-pages s))
+    (puthash index (list items nil (substring body 88 120)) (flashtex--session-pages s))
     (when (flashtex--session-running s)
       (setf (flashtex--session-reached s) (max index (flashtex--session-reached s)))
       (let ((page (flashtex--session-hold-page s)))
@@ -509,14 +516,18 @@ superseded ends as cancelled."
           (rename-file staged published t)
           (setf (flashtex--session-pdf s) published)))
       (setf (flashtex--session-count s) pages)
-      (maphash (lambda (k _) (when (>= k pages) (remhash k (flashtex--session-pages s))))
+      (maphash (lambda (k _)
+                 (when (>= k pages)
+                   (remhash k (flashtex--session-pages s))
+                   (remhash (cons #x45 k) (flashtex--session-resources s))))
                (flashtex--session-pages s))
       (flashtex--report s done)
       (let ((target (and flashtex-follow-edits (flashtex--edit-target s))))
         (setf (flashtex--session-page s)
               (max 0 (min (if target (car target) (flashtex--session-page s))
                           (1- (max pages 1)))))
-        (flashtex--show s (cdr target))))
+        (flashtex--show s (cdr target)))
+      (flashtex--preview-session s))
     (when latest
       (flashtex--release s))))
 
@@ -585,32 +596,46 @@ that page took in the viewer."
     (if (>= n #x80000000) (- n #x100000000) n)))
 
 (defun flashtex--decode (items)
-  "The glyphs of the page ITEMS that have a source, as [X Y SPAN COLUMN].
-X and Y are the glyph origin in PDF points from the top-left corner."
-  (let ((i 0) (n (length items)) (span 0) points)
+  "The page ITEMS that have a source, as (GLYPHS DRAWINGS BY-SPAN).
+GLYPHS is a vector of [X Y SPAN COLUMN PLACE]: the glyph origin in PDF
+points from the top-left corner, and the item's place in ITEMS, counted
+from 0.  DRAWINGS lists the rules, paths, images and forms as [PLACE
+SPAN].  BY-SPAN maps each span to its glyphs."
+  (let ((i 0) (n (length items)) (span 0) (place -1) points drawings
+        (by-span (make-hash-table)))
     (while (< i n)
       (let* ((op (aref items i))
              (size (and (< op (length flashtex--item-sizes))
                         (aref flashtex--item-sizes op))))
-        (setq i (1+ i))
+        (setq i (1+ i) place (1+ place))
         (cond ((= op 1)
                (unless (= span 0)
-                 (push (vector (/ (flashtex--i32-of items (+ i 4)) flashtex--sp-per-bp)
-                               (/ (flashtex--i32-of items (+ i 8)) flashtex--sp-per-bp)
-                               span
-                               (logior (aref items (+ i 12)) (ash (aref items (+ i 13)) 8)))
-                       points)))
+                 (let ((glyph (vector (/ (flashtex--i32-of items (+ i 4)) flashtex--sp-per-bp)
+                                      (/ (flashtex--i32-of items (+ i 8)) flashtex--sp-per-bp)
+                                      span
+                                      (logior (aref items (+ i 12)) (ash (aref items (+ i 13)) 8))
+                                      place)))
+                   (push glyph points)
+                   (push glyph (gethash span by-span)))))
+              ((memq op '(2 3 5 6))
+               (unless (= span 0) (push (vector place span) drawings)))
               ((= op 12) (setq span (flashtex--u32-of items i)))
               ((memq op '(9 10)) (setq size (1+ (* 8 (aref items i)))))
               ((not size) (error "FlashTeX: unknown display-list item %d" op)))
         (setq i (+ i size))))
-    (vconcat (nreverse points))))
+    (list (vconcat (nreverse points)) drawings by-span)))
+
+(defun flashtex--decoded (s page)
+  "`flashtex--decode' of PAGE of S, decoding it once."
+  (when-let* ((entry (gethash page (flashtex--session-pages s))))
+    (or (nth 1 entry)
+        (setf (nth 1 entry) (if (car entry)
+                                (flashtex--decode (car entry))
+                              (list [] nil (make-hash-table)))))))
 
 (defun flashtex--points (s page)
-  "The decoded glyphs of PAGE of S, decoding them once."
-  (when-let* ((entry (gethash page (flashtex--session-pages s))))
-    (or (cdr entry)
-        (setcdr entry (if (car entry) (flashtex--decode (car entry)) [])))))
+  "The glyphs of PAGE of S that have a source, as `flashtex--decode' gives them."
+  (car (flashtex--decoded s page)))
 
 (defun flashtex--source (s point)
   "The (FILE LINE BYTE-COLUMN) of the glyph POINT of S, or nil."
@@ -714,25 +739,31 @@ Pages near the current one are searched first."
   "Set the STATUS of S, shown in the viewer's title."
   (setf (flashtex--session-status s) status))
 
-(defun flashtex--viewer-write (s frame)
-  "Write the FRAME to the viewer of S, when it runs."
-  (when (process-live-p (flashtex--session-viewer s))
-    (process-send-string (flashtex--session-viewer s) frame)))
+(defun flashtex--write (proc frame)
+  "Write the FRAME to PROC, the viewer or the renderer, when it runs."
+  (when (process-live-p proc)
+    (process-send-string proc frame)))
+
+(defun flashtex--message (object)
+  "The frame of the message OBJECT for the viewer or the renderer."
+  (let ((body (json-serialize object)))
+    (concat (flashtex--u32 (1+ (length body))) (unibyte-string 0) body)))
 
 (defun flashtex--viewer-send (s object)
   "Send the message OBJECT to the viewer of S, when it runs."
-  (let ((body (json-serialize object)))
-    (flashtex--viewer-write s (concat (flashtex--u32 (1+ (length body))) (unibyte-string 0) body))))
+  (flashtex--write (flashtex--session-viewer s) (flashtex--message object)))
 
 (defun flashtex--forward-frame (s kind frame)
-  "Pass the host FRAME of KIND on to the viewer of S.
-Fonts, images and forms are sent once per connection, so they are kept
-for a viewer started later."
+  "Pass the host FRAME of KIND on to the viewer and the renderer of S.
+Fonts, images and forms are sent once per connection, so they are kept,
+with the pages, for a viewer or renderer started later."
   (pcase kind
     ((or #x43 #x46) (puthash (cons kind (substring frame 5 9)) frame (flashtex--session-resources s)))
+    (#x45 (puthash (cons kind (flashtex--u32-of frame 5)) frame (flashtex--session-resources s)))
     (#x44 (puthash (cons kind (plist-get (flashtex--json (substring frame 5)) :id))
                    frame (flashtex--session-resources s))))
-  (flashtex--viewer-write s frame))
+  (flashtex--write (flashtex--session-viewer s) frame)
+  (flashtex--write (flashtex--session-renderer s) frame))
 
 (defun flashtex--show (s &optional focus)
   "Send the viewer of S the published PDF.
@@ -775,7 +806,7 @@ FOCUS is a rectangle of the current page to scroll into view."
            :filter (lambda (_proc output) (flashtex--viewer-receive s output))
            :sentinel #'ignore))
     (flashtex--viewer-send s (list :crop (symbol-name flashtex-crop)))
-    (maphash (lambda (_ frame) (flashtex--viewer-write s frame))
+    (maphash (lambda (_ frame) (flashtex--write (flashtex--session-viewer s) frame))
              (flashtex--session-resources s))
     (flashtex--show s)))
 
@@ -808,6 +839,360 @@ Use this after files that are not visited in Emacs changed on disk."
     (when (eq (buffer-local-value 'flashtex--session buf) s)
       (with-current-buffer buf (setq flashtex--tick nil))))
   (flashtex--schedule s))
+
+;;;; Previews in the buffer
+
+(defcustom flashtex-preview-scale 1.0
+  "The size of the previews in the buffer, relative to the default font.
+At 1, 10pt text is as large as the default font."
+  :type 'number)
+
+(defconst flashtex--display-environments
+  '("equation" "equation*" "align" "align*" "gather" "gather*" "multline" "multline*"
+    "flalign" "flalign*" "alignat" "alignat*" "eqnarray" "eqnarray*" "displaymath")
+  "The environments previewed as displayed formulas.")
+
+(defvar flashtex-mode)
+(defvar flashtex-preview-mode)
+(defvar text-scale-mode-step)
+(defvar text-scale-mode-amount)
+
+(defvar-local flashtex--preview-revealed nil
+  "The preview overlay point is in, which shows its source.")
+
+(defvar-local flashtex--preview-timer nil
+  "The timer of the next `flashtex--preview-refresh'.")
+
+(defun flashtex--escaped-p (pos)
+  "Whether an odd number of backslashes precedes POS."
+  (save-excursion
+    (goto-char pos)
+    (cl-oddp (skip-chars-backward "\\\\"))))
+
+(defun flashtex--comment-p (pos)
+  "Whether POS follows an unescaped % on its line."
+  (save-excursion
+    (goto-char pos)
+    (let ((bol (line-beginning-position)) found)
+      (while (and (not found) (search-backward "%" bol t))
+        (setq found (not (flashtex--escaped-p (point)))))
+      found)))
+
+(defun flashtex--paragraph-bound (pos forward)
+  "The blank line after POS, or before it unless FORWARD, or the buffer's end."
+  (save-excursion
+    (goto-char pos)
+    (if (if forward
+            (re-search-forward "\n[ \t]*\n" nil t)
+          (re-search-backward "\n[ \t]*\n" nil t))
+        (if forward (match-beginning 0) (match-end 0))
+      (if forward (point-max) (point-min)))))
+
+(defun flashtex--math-end (closer limit)
+  "The end of the first match of CLOSER before LIMIT that is not escaped or
+commented out, or nil."
+  (let (found)
+    (while (and (not found) (re-search-forward closer limit t))
+      (unless (or (flashtex--escaped-p (match-beginning 0))
+                  (flashtex--comment-p (match-beginning 0)))
+        (setq found (point))))
+    found))
+
+(defun flashtex--math-regions (beg end)
+  "The formulas that start between BEG and END, as (START END DISPLAY).
+A formula is opened by $, $$, \\(, \\[ or \\begin of one of
+`flashtex--display-environments' that is not escaped or commented out,
+and closed within its paragraph."
+  (save-excursion
+    (goto-char beg)
+    (let ((opener (concat "\\$\\$?\\|\\\\[[(]\\|\\\\begin{\\("
+                          (regexp-opt flashtex--display-environments) "\\)}"))
+          regions)
+      (while (re-search-forward opener end t)
+        (let ((start (match-beginning 0))
+              (open (match-string 0))
+              (env (match-string 1)))
+          (unless (or (flashtex--escaped-p start) (flashtex--comment-p start))
+            (when-let* ((stop (flashtex--math-end
+                               (cond (env (concat "\\\\end{" (regexp-quote env) "}"))
+                                     ((equal open "\\[") "\\\\]")
+                                     ((equal open "\\(") "\\\\)")
+                                     (t (regexp-quote open)))
+                               (flashtex--paragraph-bound (point) t))))
+              (push (list start stop (not (member open '("$" "\\(")))) regions)))))
+      (nreverse regions))))
+
+(defun flashtex--line-col (pos)
+  "The line and byte column of POS, as (LINE . COLUMN)."
+  (save-excursion
+    (goto-char pos)
+    (cons (line-number-at-pos nil t)
+          (string-bytes (buffer-substring-no-properties (line-beginning-position) pos)))))
+
+(defun flashtex--line-spans (s file)
+  "The spans of S in FILE, in a table by line."
+  (let (ids (table (make-hash-table)))
+    (maphash (lambda (id name) (when (equal name file) (push id ids)))
+             (flashtex--session-files s))
+    (maphash (lambda (span src)
+               (when (memq (car src) ids) (push span (gethash (cdr src) table))))
+             (flashtex--session-spans s))
+    table))
+
+(defun flashtex--excerpt (s lines from to guess display)
+  "Where S typeset the text from FROM to TO, as (PAGE . ROWS).
+FROM and TO are (LINE . COLUMN), both included, of a file whose spans
+LINES has (`flashtex--line-spans').  ROWS lists (PLACES . BASELINE): the
+places in the page's items of the glyphs typeset from the text, with the
+rules, paths, images and forms of its lines among them, and the baseline
+of the line of text they are set in, in points from the top of the page.
+A formula that is not DISPLAY and that TeX broke across lines has a row
+for each line; a DISPLAY formula has one row, without a baseline.  The
+pages from GUESS on are tried first."
+  (let* ((spans (cl-loop for line from (car from) to (car to) append (gethash line lines)))
+         (count (flashtex--session-count s))
+         (order (append (number-sequence (min guess (max 0 (1- count))) (1- count))
+                        (number-sequence (1- (min guess count)) 0 -1))))
+    (cl-loop
+     for page in order
+     for decoded = (flashtex--decoded s page)
+     for glyphs = (and decoded
+                       (cl-loop for span in spans
+                                for line = (cdr (gethash span (flashtex--session-spans s)))
+                                append (cl-remove-if-not
+                                        (lambda (g)
+                                          (let ((col (aref g 3)))
+                                            (if (= col #xFFFF)
+                                                (< (car from) line (car to))
+                                              (and (or (> line (car from)) (>= col (cdr from)))
+                                                   (or (< line (car to)) (<= col (cdr to)))))))
+                                        (gethash span (nth 2 decoded)))))
+     when glyphs
+     return
+     (let ((glyphs (sort glyphs :key (lambda (g) (aref g 4)))))
+       (cons page
+             (mapcar (lambda (row)
+                       (flashtex--row (car decoded) (nth 1 decoded) spans row display))
+                     (if display (list glyphs) (flashtex--lines glyphs))))))))
+
+(defun flashtex--lines (glyphs)
+  "GLYPHS, in the order TeX set them, split where TeX broke the line.
+A glyph well below and left of the one before starts a new line."
+  (let (lines line prev)
+    (dolist (g glyphs)
+      (when (and prev
+                 (> (aref g 1) (+ (aref prev 1) 8))
+                 (< (aref g 0) (- (aref prev 0) 30)))
+        (push (nreverse line) lines)
+        (setq line nil))
+      (push g line)
+      (setq prev g))
+    (nreverse (cons (nreverse line) lines))))
+
+(defun flashtex--row (all drawings spans glyphs display)
+  "The row of GLYPHS for `flashtex--excerpt', as (PLACES . BASELINE).
+ALL and DRAWINGS are the page's glyphs and drawings, SPANS those of the
+text; the baseline is left out for a DISPLAY formula."
+  (let* ((places (mapcar (lambda (g) (aref g 4)) glyphs))
+         (lo (car places))
+         (hi (car (last places))))
+    (dolist (d drawings)
+      (when (and (< lo (aref d 0) hi) (memq (aref d 1) spans))
+        (push (aref d 0) places)))
+    (cons (sort places #'<) (and (not display) (flashtex--baseline all glyphs lo hi)))))
+
+(defun flashtex--baseline (all glyphs lo hi)
+  "The baseline of the line GLYPHS are set in, from ALL the page's glyphs.
+LO and HI are the first and last place of GLYPHS.  It is that of the glyph
+before them or after them, if that is beside them, else that of their
+first glyph."
+  (let* ((ys (mapcar (lambda (g) (aref g 1)) glyphs))
+         (top (- (apply #'min ys) 3))
+         (bottom (+ (apply #'max ys) 3))
+         (i (or (cl-position-if (lambda (g) (>= (aref g 4) lo)) all) 0))
+         (j (or (cl-position-if (lambda (g) (> (aref g 4) hi)) all) (length all)))
+         (beside (lambda (k) (and (< -1 k (length all))
+                                  (<= top (aref (aref all k) 1) bottom)
+                                  (aref (aref all k) 1)))))
+    (or (funcall beside (1- i)) (funcall beside j) (aref (car glyphs) 1))))
+
+(defun flashtex--hex (color fallback)
+  "COLOR as #rrggbb, or FALLBACK when it is not a known colour."
+  (if-let* ((rgb (and color (color-name-to-rgb color))))
+      (apply #'color-rgb-to-hex (append rgb '(2)))
+    fallback))
+
+(defun flashtex--preview-style ()
+  "The scale, in pixels per point, and the colours of the previews.
+The scale follows the size of the buffer's text, `text-scale-mode' too."
+  (list (* flashtex-preview-scale
+           (if (bound-and-true-p text-scale-mode)
+               (expt text-scale-mode-step text-scale-mode-amount)
+             1)
+           (/ (or (ignore-errors (aref (font-info (face-font 'default)) 2))
+                  (default-font-height))
+              10.0))
+        (flashtex--hex (face-foreground 'default nil t) "#000000")
+        (flashtex--hex (face-background 'default nil t) "#ffffff")))
+
+(defun flashtex--preview-request (s ov excerpt style)
+  "Have the renderer of S draw the rows of EXCERPT for the overlay OV.
+STYLE is from `flashtex--preview-style'.  Nothing is drawn again that is
+shown already."
+  (pcase-let* ((`(,page . ,rows) excerpt)
+               (`(,scale ,fg ,bg) style)
+               (key (list (nth 2 (gethash page (flashtex--session-pages s))) rows style)))
+    (unless (equal key (overlay-get ov 'flashtex-key))
+      (let ((id (cl-incf (flashtex--session-render-id s))))
+        (overlay-put ov 'flashtex-key key)
+        (overlay-put ov 'flashtex-render id)
+        (puthash id ov (flashtex--session-renders s))
+        (flashtex--write (flashtex--session-renderer s)
+                         (flashtex--message
+                          (list :render id :page page :scale scale :fg fg :bg bg
+                                :rows (vconcat
+                                       (mapcar (lambda (row)
+                                                 (list :items (vconcat (car row))
+                                                       :baseline (or (cdr row) :null)))
+                                               rows)))))))))
+
+(defun flashtex--preview-show (ov)
+  "Show the image of OV in place of its source, or after it while point is in it.
+The image of a displayed formula then goes on a line of its own."
+  (with-current-buffer (overlay-buffer ov)
+    (let ((image (overlay-get ov 'flashtex-image))
+          (inside (and (<= (overlay-start ov) (point)) (< (point) (overlay-end ov)))))
+      (when inside
+        (setq flashtex--preview-revealed ov))
+      (overlay-put ov 'display (unless inside image))
+      (overlay-put ov 'after-string
+                   (and inside image
+                        (concat (if (overlay-get ov 'flashtex-display) "\n" " ")
+                                (propertize " " 'display image)))))))
+
+(defun flashtex--renderer-receive (s output)
+  "Put the images the renderer of S sends in OUTPUT on their overlays."
+  (let ((lines (split-string (concat (flashtex--session-renderer-output s) output) "\n")))
+    (setf (flashtex--session-renderer-output s) (car (last lines)))
+    (dolist (line (butlast lines))
+      (when-let* ((msg (ignore-error json-error (json-parse-string line :object-type 'plist)))
+                  (id (plist-get msg :rendered))
+                  (ov (gethash id (flashtex--session-renders s))))
+        (remhash id (flashtex--session-renders s))
+        (when-let* (((overlay-buffer ov))
+                    ((eql (overlay-get ov 'flashtex-render) id))
+                    (png (plist-get msg :png)))
+          (overlay-put ov 'flashtex-image
+                       (create-image (base64-decode-string png) 'png t
+                                     :ascent (or (plist-get msg :ascent) 'center)
+                                     :scale 1.0))
+          (flashtex--preview-show ov))))))
+
+(defun flashtex--open-renderer (s)
+  "Start the renderer of S unless it runs."
+  (unless (process-live-p (flashtex--session-renderer s))
+    (setf (flashtex--session-renderer-output s) "")
+    (let ((proc (make-process
+                 :name "flashtex-renderer"
+                 :command (list (flashtex--program flashtex-viewer-program) "--render")
+                 :connection-type 'pipe :noquery t :coding '(utf-8-unix . binary)
+                 :stderr (get-buffer-create " *flashtex-renderer-errors*")
+                 :filter (lambda (_proc output) (flashtex--renderer-receive s output))
+                 :sentinel #'ignore)))
+      (setf (flashtex--session-renderer s) proc)
+      (maphash (lambda (_ frame) (flashtex--write proc frame))
+               (flashtex--session-resources s)))))
+
+(defun flashtex--preview-refresh (buffer)
+  "Bring the previews of the formulas BUFFER shows in its windows up to date."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq flashtex--preview-timer nil)
+      (when-let* ((s flashtex--session)
+                  (file buffer-file-name)
+                  (lines (flashtex--line-spans s (file-truename file)))
+                  (style (flashtex--preview-style))
+                  (guess 0))
+        (save-restriction
+          (widen)
+          (dolist (w (get-buffer-window-list buffer nil t))
+            (let* ((beg (flashtex--paragraph-bound (window-start w) nil))
+                   (end (flashtex--paragraph-bound (window-end w t) t))
+                   (old (cl-remove-if-not (lambda (ov) (overlay-get ov 'flashtex-preview))
+                                          (overlays-in beg end))))
+              (pcase-dolist (`(,start ,stop ,display) (flashtex--math-regions beg end))
+                (let ((ov (or (cl-find-if (lambda (ov) (and (= (overlay-start ov) start)
+                                                            (= (overlay-end ov) stop)))
+                                          old)
+                              (let ((ov (make-overlay start stop nil t nil)))
+                                (overlay-put ov 'flashtex-preview t)
+                                (overlay-put ov 'evaporate t)
+                                ov))))
+                  (setq old (delq ov old))
+                  (overlay-put ov 'flashtex-display display)
+                  (when-let* ((excerpt (flashtex--excerpt s lines (flashtex--line-col start)
+                                                          (flashtex--line-col (1- stop))
+                                                          guess display)))
+                    (setq guess (car excerpt))
+                    (flashtex--preview-request s ov excerpt style))))
+              (mapc #'delete-overlay old))))))))
+
+(defun flashtex--preview-schedule (&rest _)
+  "Refresh the previews of the current buffer shortly."
+  (when (and flashtex-preview-mode (not flashtex--preview-timer))
+    (setq flashtex--preview-timer
+          (run-with-timer 0.05 nil #'flashtex--preview-refresh (current-buffer)))))
+
+(defun flashtex--preview-session (s)
+  "Refresh the previews of the buffers of S shortly."
+  (dolist (buf (buffer-list))
+    (with-current-buffer buf
+      (when (eq flashtex--session s)
+        (flashtex--preview-schedule)))))
+
+(defun flashtex--preview-all (&rest _)
+  "Refresh the previews of every buffer shortly, as after a new font or theme."
+  (dolist (buf (buffer-list))
+    (with-current-buffer buf
+      (flashtex--preview-schedule))))
+
+(defun flashtex--preview-reveal ()
+  "Show the source of the formula point is in, and the image of the one it left."
+  (let ((ov (cl-find-if (lambda (ov) (overlay-get ov 'flashtex-preview)) (overlays-at (point))))
+        (old flashtex--preview-revealed))
+    (unless (eq ov old)
+      (setq flashtex--preview-revealed ov)
+      (when (and old (overlay-buffer old))
+        (flashtex--preview-show old))
+      (when ov
+        (flashtex--preview-show ov)))))
+
+;;;###autoload
+(define-minor-mode flashtex-preview-mode
+  "Show the formulas of the buffer as FlashTeX typesets them.
+While point is in a formula, its source shows, followed by its image.
+The images follow the edits as the viewer does, and the size of the
+buffer's text.  This turns on `flashtex-mode' if needed."
+  :lighter nil
+  (save-restriction
+    (widen)
+    (remove-overlays (point-min) (point-max) 'flashtex-preview t))
+  (setq flashtex--preview-revealed nil)
+  (remove-hook 'post-command-hook #'flashtex--preview-reveal t)
+  (remove-hook 'window-scroll-functions #'flashtex--preview-schedule t)
+  (remove-hook 'text-scale-mode-hook #'flashtex--preview-schedule t)
+  (when flashtex-preview-mode
+    (unless flashtex-mode
+      (flashtex-mode 1))
+    (if (not flashtex-mode)
+        (setq flashtex-preview-mode nil)
+      (flashtex--open-renderer flashtex--session)
+      (add-hook 'post-command-hook #'flashtex--preview-reveal nil t)
+      (add-hook 'window-scroll-functions #'flashtex--preview-schedule nil t)
+      (add-hook 'text-scale-mode-hook #'flashtex--preview-schedule nil t)
+      (add-hook 'after-setting-font-hook #'flashtex--preview-all)
+      (add-hook 'enable-theme-functions #'flashtex--preview-all)
+      (flashtex--preview-schedule))))
 
 ;;;; Installation
 
@@ -1030,6 +1415,7 @@ viewer; Ctrl+click in the viewer shows the source of the text clicked."
       (remove-hook 'after-change-functions #'flashtex--after-change t)
       (remove-hook 'after-revert-hook #'flashtex--after-revert t)
       (remove-hook 'kill-buffer-hook #'flashtex--detach t)
+      (flashtex-preview-mode -1)
       (flashtex--detach))))
 
 ;;;###autoload

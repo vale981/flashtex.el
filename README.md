@@ -141,11 +141,32 @@ viewer. Other files of the same document (`\include`d chapters with
 | `C-c C-v` (`flashtex-forward-search`) | Show the text at point in the viewer and highlight its line |
 | Ctrl+click in the viewer | Go to the source of the text clicked |
 | `M-x flashtex-viewer` | Open the viewer again after closing it |
+| `M-x flashtex-preview-mode` | Show the buffer's formulas typeset, in the buffer |
 | `M-x flashtex-show-log` | Show the last compile's errors and warnings |
 | `M-x flashtex-resync` | Copy the project again, after files not open in Emacs changed on disk |
 
 The mode line shows ⚡, with the number of errors when the last compile had
 some. The viewer's title shows the compile status.
+
+### Formulas in the buffer
+
+`flashtex-preview-mode` shows the formulas of the buffer as the engine
+typesets them: `$...$`, `\(...\)`, `\[...\]`, `$$...$$` and the
+environments `equation`, `align`, `gather`, `multline`, `flalign`,
+`alignat`, `eqnarray` and `displaymath`, starred or not. A formula shows
+its source while point is in it, with its image after it (below it for
+a displayed formula), and its image again once point leaves it. The
+images follow the edits as the viewer does: a formula is drawn again
+when the engine sends its page anew, in the colors of the default face
+and at the size of the default font, so `text-scale-adjust`, a font
+change and a theme change redraw them.
+
+The images come from the display list, not from a separate LaTeX run: a
+formula is drawn exactly as it is typeset in the document, with its
+number, its fonts and macros. `flashtex-viewer --render`, started for the
+first buffer that turns the mode on, draws them without a window. A
+formula on a page the display list cannot draw (one with a font it does
+not embed) keeps its source.
 
 ### The viewer
 
@@ -200,6 +221,7 @@ leave out review comments in the preview only:
 
 | Option | Default | |
 |---|---|---|
+| `flashtex-preview-scale` | `1.0` | The size of the formulas in the buffer: at 1, 10pt text is as large as the default font |
 | `flashtex-crop` | `off` | The viewer's crop when it opens: `off`, `margins` or `body` |
 | `flashtex-follow-edits` | `t` | Keep the text at point in view while typing |
 | `flashtex-tikz-externalize` | `nil` | Let `\tikzexternalize` run. It needs shell escape, which the preview does not allow, so by default TikZ pictures are typeset in place |
