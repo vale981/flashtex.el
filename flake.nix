@@ -11,7 +11,7 @@
         "aarch64-linux"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      version = "0.2.0";
+      version = "0.3.0";
     in
     {
       # The engine host (FlashTeX with this repository's patches) and the

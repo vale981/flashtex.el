@@ -5,7 +5,7 @@
 ;; Author: Valentin Boettcher
 ;; URL: https://github.com/vale981/flashtex.el
 ;; Package-Requires: ((emacs "30.1"))
-;; Version: 0.2.0
+;; Version: 0.3.0
 ;; Keywords: tex
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -1585,7 +1585,7 @@ On the variable `exec-path', else the one `flashtex-install' installed."
   "The programs the preview needs that are not installed."
   (seq-remove #'flashtex--program (list flashtex-host-program flashtex-viewer-program)))
 
-(defconst flashtex-version "0.2.0"
+(defconst flashtex-version "0.3.0"
   "The version of flashtex.el, which picks the release to download.")
 
 (defcustom flashtex-release-url
