@@ -1,0 +1,24 @@
+diff --git a/crates/flashtex-engine/src/displaylist/mod.rs b/crates/flashtex-engine/src/displaylist/mod.rs
+index e4ec2b0..c8e3f38 100644
+--- a/crates/flashtex-engine/src/displaylist/mod.rs
++++ b/crates/flashtex-engine/src/displaylist/mod.rs
+@@ -1578,12 +1578,16 @@ impl Globals {
+ 
+     #[inline(never)]
+     fn dl_mark(&mut self, p: i32) {
++        // A ligature's character is shipped from `lig_trick`, right after
++        // the ligature node, whose place it keeps.
++        if p == crate::generated::consts::lig_trick {
++            return;
++        }
+         let pdf_ptr = self.pdf_ptr;
+         with(|st| {
++            // A node without a source (loc 0, as the output routine's) gets
++            // a marker too, or it would take the source of the one before.
+             let loc = self.side_get(p);
+-            if loc == 0 {
+-                return;
+-            }
+             let Some(cap) = st.capture.as_ref() else {
+                 return;
+             };

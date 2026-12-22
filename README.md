@@ -258,6 +258,14 @@ multi-line equation found nothing. The patch has the nodes made from each
 noad take the position of that noad, as words that the hyphenator rebuilds
 take their first letter's. It changes no output.
 
+`patches/flashtex-unsourced.patch` gives the material that has no place
+in the source, such as the running heads and page numbers that the output
+routine makes, no source position in the display list. It used to take
+the position of the text drawn before it, so a page number belonged to
+the paragraph above it, in the previews in the buffer, and Ctrl+click on it
+went to that paragraph's line. A ligature's character, which pdfTeX ships
+from a scratch node, keeps the ligature's position.
+
 `patches/flashtex-convergence.patch` lets more edits converge: the engine
 stops once its state matches the previous run's, instead of re-typesetting
 the rest of the document.
