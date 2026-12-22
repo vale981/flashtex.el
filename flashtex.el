@@ -100,7 +100,7 @@ default the preview typesets TikZ pictures in place."
   (page 0) (count 0) pdf
   diagnostics (errors 0) status viewer (viewer-output "")
   (pages (make-hash-table)) (files (make-hash-table)) (spans (make-hash-table))
-  last-buffer
+  last-buffer watches
   ;; The process drawing the previews in the buffers, and the overlays
   ;; waiting for its images, by request id.
   renderer (renderer-output "") (renders (make-hash-table)) (render-id 0)
@@ -112,6 +112,8 @@ default the preview typesets TikZ pictures in place."
   running (reached -1) hold-page)
 
 (declare-function TeX-master-file "ext:tex")
+(declare-function file-notify-add-watch "filenotify" (file flags callback))
+(declare-function file-notify-rm-watch "filenotify" (descriptor))
 (declare-function font-info "font.c" (name &optional frame))
 
 (defvar flashtex--sessions (make-hash-table :test #'equal)
@@ -142,6 +144,51 @@ Nil when the host needs the whole buffer.")
                                     (expand-file-name name output))))
             ((file-regular-p file)
              (copy-file file (expand-file-name name to) t t))))))
+
+(defconst flashtex--ignored-files
+  (concat "\\`\\.#\\|~\\'\\|\\`#.*#\\'\\|\\."
+          (regexp-opt '("aux" "log" "fls" "fdb_latexmk" "synctex.gz" "blg" "bcf" "run.xml"
+                        "toc" "lof" "lot" "out" "nav" "snm" "idx" "ilg" "xdv"))
+          "\\'")
+  "Files whose changes on disk the preview does not follow: those of
+builds and editors.")
+
+(defun flashtex--watch (s dir)
+  "Follow the changes of the files in DIR, a project directory of S, and
+in its subdirectories, unless a buffer of S visits them."
+  (when (require 'filenotify nil t)
+    (with-demoted-errors "FlashTeX: cannot watch the project: %S"
+      (push (file-notify-add-watch dir '(change)
+                                   (lambda (event) (flashtex--file-changed s event)))
+            (flashtex--session-watches s))
+      (dolist (sub (directory-files dir t directory-files-no-dot-files-regexp t))
+        (when (and (file-directory-p sub) (not (file-symlink-p sub))
+                   (not (member (file-name-nondirectory sub) flashtex-excluded-directories)))
+          (flashtex--watch s sub))))))
+
+(defun flashtex--file-changed (s event)
+  "Copy the file of the file notification EVENT of S to the project copy.
+Files that buffers of S visit get there from the buffer instead."
+  (pcase-let* ((`(,_ ,action ,file . ,rest) event)
+               (file (if (eq action 'renamed) (car rest) file))
+               (rel (and (memq action '(created changed renamed attribute-changed))
+                         (gethash (flashtex--session-main s) flashtex--sessions)
+                         (flashtex--relative s file))))
+    (when-let* ((rel)
+                ((not (string-match-p flashtex--ignored-files (file-name-nondirectory file))))
+                ((not (member (file-name-nondirectory file) flashtex-excluded-directories)))
+                ((not (when-let* ((buf (find-buffer-visiting file)))
+                        (eq (buffer-local-value 'flashtex--session buf) s)))))
+      (let ((copy (expand-file-name rel (flashtex--session-mirror s))))
+        (cond ((and (file-directory-p file) (not (file-symlink-p file)))
+               (when (eq action 'created)
+                 (flashtex--copy-tree file copy (expand-file-name rel (flashtex--session-output s)))
+                 (flashtex--watch s file)
+                 (flashtex--schedule s)))
+              ((file-regular-p file)
+               (with-demoted-errors "FlashTeX: %S"
+                 (copy-file file copy t t)
+                 (flashtex--schedule s))))))))
 
 (defun flashtex--relative (s file)
   "FILE relative to the project of S, or nil when outside of it."
@@ -255,6 +302,7 @@ points into it stay valid."
     (unless flashtex-tikz-externalize
       (flashtex--shadow-tikz-external (flashtex--session-mirror s)))
     (write-region "" nil (expand-file-name flashtex--marker (flashtex--session-mirror s)) nil 'silent)
+    (flashtex--watch s (flashtex--session-project s))
     (setf (flashtex--session-host s)
           (make-process
            :name "flashtex-host"
@@ -295,6 +343,7 @@ points into it stay valid."
   "End session S and remove its files."
   (remhash (flashtex--session-main s) flashtex--sessions)
   (when-let* ((timer (flashtex--session-timer s))) (cancel-timer timer))
+  (mapc #'file-notify-rm-watch (flashtex--session-watches s))
   (when (process-live-p (flashtex--session-conn s))
     (with-demoted-errors "FlashTeX: closing the connection: %S"
       (flashtex--send s 4 (make-hash-table)))
@@ -819,6 +868,11 @@ FOCUS is a rectangle of the current page to scroll into view."
   (interactive)
   (flashtex--open-viewer (flashtex--current)))
 
+(defun flashtex-output-directory ()
+  "The directory the preview of the current document writes its .aux,
+.bbl and .log files to.  They are those of the latest compile."
+  (flashtex--session-output (flashtex--current)))
+
 (defun flashtex-show-log ()
   "Show the diagnostics of the last compile."
   (interactive)
@@ -826,7 +880,8 @@ FOCUS is a rectangle of the current page to scroll into view."
 
 (defun flashtex-resync ()
   "Copy the project files to the host again and recompile.
-Use this after files that are not visited in Emacs changed on disk."
+Changes on disk reach the preview by themselves where Emacs can watch
+files; this is for the other cases."
   (interactive)
   (let ((s (flashtex--current)))
     (flashtex--copy-tree (flashtex--session-project s) (flashtex--session-mirror s)

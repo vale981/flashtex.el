@@ -143,10 +143,16 @@ viewer. Other files of the same document (`\include`d chapters with
 | `M-x flashtex-viewer` | Open the viewer again after closing it |
 | `M-x flashtex-preview-mode` | Show the buffer's formulas typeset, in the buffer |
 | `M-x flashtex-show-log` | Show the last compile's errors and warnings |
-| `M-x flashtex-resync` | Copy the project again, after files not open in Emacs changed on disk |
+| `M-x flashtex-resync` | Copy the project again, where Emacs cannot watch it for changes |
 
 The mode line shows ⚡, with the number of errors when the last compile had
 some. The viewer's title shows the compile status.
+
+Files that change on disk, such as a `.bib` file exported by Zotero or
+saved from another buffer, reach the preview by themselves; build products
+(`.aux`, `.log` and the like) are left out. The preview compiles in a
+copy of the project and writes its own `.aux`, `.bbl` and `.log` files,
+those of the latest compile, to `(flashtex-output-directory)`.
 
 ### Formulas in the buffer
 
