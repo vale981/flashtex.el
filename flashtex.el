@@ -50,6 +50,7 @@
 (require 'seq)
 (require 'url)
 (require 'subr-x)
+(require 'transient)
 
 (defgroup flashtex nil
   "Live pdfLaTeX preview through FlashTeX."
@@ -1241,8 +1242,8 @@ figure counts, so that point there shows its source."
 
 (defun flashtex--preview-show (ov)
   "Show the image of OV in place of its source, or while point is in it,
-the source, followed by the image unless OV is a paragraph.  The image of
-a displayed formula or a figure then goes on a line of its own."
+the source, followed by the image.  The image of a displayed formula, a
+figure or a paragraph then goes on a line of its own."
   (with-current-buffer (overlay-buffer ov)
     (let ((image (overlay-get ov 'flashtex-image))
           (kind (overlay-get ov 'flashtex-kind))
@@ -1251,8 +1252,9 @@ a displayed formula or a figure then goes on a line of its own."
         (cl-pushnew ov flashtex--preview-revealed))
       (overlay-put ov 'display (unless inside image))
       (overlay-put ov 'after-string
-                   (and inside image (not (eq kind 'text))
-                        (concat (if (eq kind 'inline) " " "\n")
+                   (and inside image
+                        (concat (propertize " " 'cursor t)
+                                (unless (eq kind 'inline) "\n")
                                 (propertize " " 'display image)))))))
 
 (defun flashtex--renderer-receive (s output)
@@ -1407,6 +1409,107 @@ if needed."
            (if flashtex-preview-kinds
                (mapconcat #'symbol-name flashtex-preview-kinds ", ")
              "nothing")))
+
+(dolist (kind '(formulas figures references citations text))
+  (defalias (intern (format "flashtex-preview-toggle-%s" kind))
+    (lambda () (interactive) (flashtex-preview-toggle kind))
+    (format "Toggle the preview of %s in this buffer." kind)))
+
+(defun flashtex--menu-label (label on)
+  "LABEL, followed by whether it is ON, for `flashtex-menu'."
+  (concat label " "
+          (if on
+              (propertize "(on)" 'face 'transient-value)
+            (propertize "(off)" 'face 'transient-inactive-value))))
+
+(defun flashtex--menu-value (label value)
+  "LABEL, followed by VALUE, for `flashtex-menu'."
+  (concat label " " (propertize (format "(%s)" value) 'face 'transient-value)))
+
+(defun flashtex--kind-label (kind)
+  "The description of KIND in `flashtex-menu', with whether it is on."
+  (flashtex--menu-label (if (eq kind 'text) "Whole document" (capitalize (symbol-name kind)))
+                        (and flashtex-preview-mode (memq kind flashtex-preview-kinds))))
+
+(defun flashtex-set-preview-scale (scale)
+  "Set `flashtex-preview-scale' to SCALE and redraw the previews."
+  (interactive (list (read-number "Preview scale: " flashtex-preview-scale)))
+  (setq flashtex-preview-scale scale)
+  (flashtex--preview-all))
+
+(defun flashtex-cycle-crop ()
+  "Set `flashtex-crop' to the next crop, and the viewer's with it."
+  (interactive)
+  (setq flashtex-crop (pcase flashtex-crop ('off 'margins) ('margins 'body) (_ 'off)))
+  (when flashtex--session
+    (flashtex--viewer-send flashtex--session (list :crop (symbol-name flashtex-crop)))))
+
+(defun flashtex-set-delay (seconds)
+  "Set `flashtex-delay' to SECONDS."
+  (interactive (list (read-number "Seconds to wait before compiling: " flashtex-delay)))
+  (setq flashtex-delay seconds))
+
+(defun flashtex-toggle-external-tools ()
+  "Switch `flashtex-external-tools' between \"auto\" and \"off\"."
+  (interactive)
+  (setq flashtex-external-tools (if (equal flashtex-external-tools "auto") "off" "auto")))
+
+(defun flashtex-toggle-follow-edits ()
+  "Toggle `flashtex-follow-edits'."
+  (interactive)
+  (setq flashtex-follow-edits (not flashtex-follow-edits)))
+
+(defun flashtex-toggle-tikz-externalize ()
+  "Toggle `flashtex-tikz-externalize', for the sessions started after."
+  (interactive)
+  (setq flashtex-tikz-externalize (not flashtex-tikz-externalize)))
+
+;;;###autoload (autoload 'flashtex-menu "flashtex" nil t)
+(transient-define-prefix flashtex-menu ()
+  "The preview of the current document, what it shows and its options."
+  [["Preview"
+    ("m" flashtex-mode
+     :description (lambda () (flashtex--menu-label "Live preview" flashtex-mode))
+     :transient t)
+    ("v" "Show point in the viewer" flashtex-forward-search)
+    ("o" "Open the viewer again" flashtex-viewer)
+    ("k" flashtex-cycle-crop
+     :description (lambda () (flashtex--menu-value "Crop" flashtex-crop))
+     :transient t)
+    ("l" "Show the log" flashtex-show-log)
+    ("R" "Copy the project again" flashtex-resync)]
+   ["In the buffer"
+    ("p" flashtex-preview-mode
+     :description (lambda () (flashtex--menu-label "Typeset" flashtex-preview-mode))
+     :transient t)
+    ("f" flashtex-preview-toggle-formulas
+     :description (lambda () (flashtex--kind-label 'formulas)) :transient t)
+    ("g" flashtex-preview-toggle-figures
+     :description (lambda () (flashtex--kind-label 'figures)) :transient t)
+    ("r" flashtex-preview-toggle-references
+     :description (lambda () (flashtex--kind-label 'references)) :transient t)
+    ("c" flashtex-preview-toggle-citations
+     :description (lambda () (flashtex--kind-label 'citations)) :transient t)
+    ("t" flashtex-preview-toggle-text
+     :description (lambda () (flashtex--kind-label 'text)) :transient t)
+    ("s" flashtex-set-preview-scale
+     :description (lambda () (flashtex--menu-value "Scale" flashtex-preview-scale))
+     :transient t)]
+   ["Compiling"
+    ("d" flashtex-set-delay
+     :description (lambda () (flashtex--menu-value "Delay" flashtex-delay))
+     :transient t)
+    ("e" flashtex-toggle-external-tools
+     :description (lambda () (flashtex--menu-label "External tools"
+                                                   (equal flashtex-external-tools "auto")))
+     :transient t)
+    ("F" flashtex-toggle-follow-edits
+     :description (lambda () (flashtex--menu-label "Follow edits" flashtex-follow-edits))
+     :transient t)
+    ("x" flashtex-toggle-tikz-externalize
+     :description (lambda () (flashtex--menu-label "TikZ externalize"
+                                                   flashtex-tikz-externalize))
+     :transient t)]])
 
 ;;;###autoload
 (define-minor-mode flashtex-preview-mode
@@ -1627,13 +1730,15 @@ once the installation succeeded."
       " ⚡")))
 
 (defvar-keymap flashtex-mode-map
-  "C-c C-v" #'flashtex-forward-search)
+  "C-c C-v" #'flashtex-forward-search
+  "C-c C-x" #'flashtex-menu)
 
 ;;;###autoload
 (define-minor-mode flashtex-mode
   "Live preview of the current LaTeX document through FlashTeX.
 \\<flashtex-mode-map>\\[flashtex-forward-search] shows the text at point in the
-viewer; Ctrl+click in the viewer shows the source of the text clicked."
+viewer; Ctrl+click in the viewer shows the source of the text clicked.
+\\[flashtex-menu] opens a menu of the preview and its options."
   :lighter (:eval (flashtex--lighter))
   (if (and flashtex-mode (flashtex--missing))
       (progn

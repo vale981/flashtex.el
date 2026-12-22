@@ -53,9 +53,9 @@
      (type ", plucked at a quarter") (pause 1.5)
      (find "\\section{Energy}") (pause 3))
     (document
-     "flashtex-preview-toggle text: the whole document, but for the paragraph at point"
+     "C-c C-x t: the whole document typeset, but for the paragraph at point"
      (do (flashtex-preview-mode 1)) (pause 2)
-     (do (flashtex-preview-toggle 'text)) (pause 3)
+     (keys "C-c C-x") (pause 2) (keys "t") (pause 2.5) (keys "C-g") (pause 1)
      (find "drawn in Figure~\\ref{fig:modes}.") (pause 1.5)
      (type " Higher modes have more nodes.") (pause 1)
      (find "\\end{figure}\n") (pause 3))

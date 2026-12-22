@@ -142,7 +142,7 @@ viewer. Other files of the same document (`\include`d chapters with
 | Ctrl+click in the viewer | Go to the source of the text clicked |
 | `M-x flashtex-viewer` | Open the viewer again after closing it |
 | `M-x flashtex-preview-mode` | Show the buffer's formulas and figures typeset, in the buffer |
-| `M-x flashtex-preview-toggle` | Switch formulas, figures, references, citations or the whole document (`text`) on or off in the preview in the buffer |
+| `C-c C-x` (`flashtex-menu`) | A menu of the preview and its options with their current values: what the buffer shows typeset, the viewer's crop, the compile delay, external tools and the rest |
 | `M-x flashtex-show-log` | Show the last compile's errors and warnings |
 | `M-x flashtex-resync` | Copy the project again, where Emacs cannot watch it for changes |
 
@@ -159,7 +159,8 @@ those of the latest compile, to `(flashtex-output-directory)`.
 
 `flashtex-preview-mode` shows parts of the buffer as the engine typesets
 them, in place of their source. `flashtex-preview-kinds` says which, and
-`M-x flashtex-preview-toggle` switches each on or off in a buffer:
+`C-c C-x` (`flashtex-menu`) shows which are on and switches each in a
+buffer (`flashtex-preview-toggle` does the same without the menu):
 
 - `formulas`: `$...$`, `\(...\)`, `\[...\]`, `$$...$$` and the
   environments `equation`, `align`, `gather`, `multline`, `flalign`,
@@ -174,11 +175,10 @@ them, in place of their source. `flashtex-preview-kinds` says which, and
   blank line, so that the whole document reads typeset.
 
 By default formulas and figures are shown. Each part shows its source
-while point is in it, and its image again once point leaves it. A
-formula, reference, citation or figure shows its image after its source
-meanwhile (below it, for a displayed formula or a figure), so the image
-follows the typing; a paragraph shows only its source, with the formulas
-in it still typeset except for the one point is in. The images follow the
+while point is in it, followed by its image, which follows the typing
+(below the source, for a displayed formula, a figure or a paragraph), and
+only its image again once point leaves it. The formulas in a paragraph
+point is in stay typeset, except for the one point is in. The images follow the
 edits as the viewer does: a part is drawn again when the engine sends its
 page anew, in the colors of the default face and at the size of the
 default font, so `text-scale-adjust`, a font change and a theme change
