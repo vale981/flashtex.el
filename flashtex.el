@@ -34,7 +34,8 @@
 ;; viewer takes its keys and colours from the user's zathurarc and its
 ;; own ~/.config/flashtex/viewerrc, and searches the text with / and ?.
 ;; The frames' source spans give forward and inverse search, and let
-;; `flashtex-preview-mode' show the formulas of a buffer typeset in place.
+;; `flashtex-preview-mode' show the formulas, figures or the whole of a
+;; buffer typeset in place.
 ;;
 ;; The host writes the buffers it is sent to disk before compiling, so it
 ;; works on a private copy of the project directory, never on the original.
@@ -902,6 +903,21 @@ files; this is for the other cases."
 At 1, 10pt text is as large as the default font."
   :type 'number)
 
+(defcustom flashtex-preview-kinds '(formulas figures)
+  "What `flashtex-preview-mode' shows typeset in the buffer.
+`formulas' are the math, `figures' the environments of
+`flashtex--figure-environments', `references' \\ref and its kin,
+`citations' \\cite and its kin, and `text' the other paragraphs of the
+document's body.  With `text', the whole document shows typeset but for
+the paragraph point is in.  `flashtex-preview-toggle' changes this in a
+buffer."
+  :type '(set (const formulas) (const figures) (const references) (const citations)
+              (const text)))
+
+(defconst flashtex--figure-environments
+  '("figure" "figure*" "table" "table*" "wrapfigure" "sidewaysfigure" "sidewaystable")
+  "The environments previewed as figures.")
+
 (defconst flashtex--display-environments
   '("equation" "equation*" "align" "align*" "gather" "gather*" "multline" "multline*"
     "flalign" "flalign*" "alignat" "alignat*" "eqnarray" "eqnarray*" "displaymath")
@@ -913,7 +929,7 @@ At 1, 10pt text is as large as the default font."
 (defvar text-scale-mode-amount)
 
 (defvar-local flashtex--preview-revealed nil
-  "The preview overlay point is in, which shows its source.")
+  "The preview overlays point is in, which show their source.")
 
 (defvar-local flashtex--preview-timer nil
   "The timer of the next `flashtex--preview-refresh'.")
@@ -954,7 +970,8 @@ commented out, or nil."
     found))
 
 (defun flashtex--math-regions (beg end)
-  "The formulas that start between BEG and END, as (START END DISPLAY).
+  "The formulas that start between BEG and END, as (START END KIND),
+KIND being `inline' or `display'.
 A formula is opened by $, $$, \\(, \\[ or \\begin of one of
 `flashtex--display-environments' that is not escaped or commented out,
 and closed within its paragraph."
@@ -974,8 +991,73 @@ and closed within its paragraph."
                                      ((equal open "\\(") "\\\\)")
                                      (t (regexp-quote open)))
                                (flashtex--paragraph-bound (point) t))))
-              (push (list start stop (not (member open '("$" "\\(")))) regions)))))
+              (push (list start stop (if (member open '("$" "\\(")) 'inline 'display))
+                    regions)))))
       (nreverse regions))))
+
+(defun flashtex--figure-regions (beg end)
+  "The figures that start between BEG and END, as (START END figure)."
+  (save-excursion
+    (goto-char beg)
+    (let ((opener (concat "\\\\begin{\\(" (regexp-opt flashtex--figure-environments) "\\)}"))
+          regions)
+      (while (re-search-forward opener end t)
+        (let ((start (match-beginning 0))
+              (env (match-string 1)))
+          (unless (or (flashtex--escaped-p start) (flashtex--comment-p start))
+            (when-let* ((stop (flashtex--math-end
+                               (concat "\\\\end{" (regexp-quote env) "}") nil)))
+              (push (list start stop 'figure) regions)))))
+      (nreverse regions))))
+
+(defconst flashtex--command-regexps
+  '((references . "\\\\\\(?:eq\\|page\\|auto\\|name\\|[cC]\\|v\\|V\\)?ref\\*?{[^{}]*}")
+    (citations . "\\\\[a-zA-Z]*cite[a-zA-Z]*\\*?\\(?:\\[[^]]*\\]\\)\\{0,2\\}{[^{}]*}"))
+  "The commands previewed as each kind of `flashtex-preview-kinds'.")
+
+(defun flashtex--command-regions (kind beg end)
+  "The commands of KIND that start between BEG and END, as (START END
+inline)."
+  (save-excursion
+    (goto-char beg)
+    (let (regions)
+      (while (re-search-forward (alist-get kind flashtex--command-regexps) end t)
+        (unless (or (flashtex--escaped-p (match-beginning 0))
+                    (flashtex--comment-p (match-beginning 0)))
+          (push (list (match-beginning 0) (match-end 0) 'inline) regions)))
+      (nreverse regions))))
+
+(defun flashtex--body ()
+  "The start and end of the document's body, or of the buffer if it has
+no \\begin{document}."
+  (save-excursion
+    (goto-char (point-min))
+    (if (re-search-forward "^[ \t]*\\\\begin{document}.*\n?" nil t)
+        (cons (point) (if (re-search-forward "^[ \t]*\\\\end{document}" nil t)
+                          (match-beginning 0)
+                        (point-max)))
+      (cons (point-min) (point-max)))))
+
+(defun flashtex--text-regions (beg end skip)
+  "The paragraphs of the body that start between BEG and END, as (START
+END text), split around the regions SKIP, which come in order."
+  (pcase-let ((`(,body-beg . ,body-end) (flashtex--body))
+              (regions nil))
+    (save-excursion
+      (goto-char (max beg body-beg))
+      (while (progn (skip-chars-forward " \t\n") (< (point) (min end body-end)))
+        (let ((from (point))
+              (stop (min body-end (flashtex--paragraph-bound (point) t))))
+          (dolist (r skip)
+            (when (and (< (car r) stop) (> (nth 1 r) from))
+              (push (list from (car r)) regions)
+              (setq from (nth 1 r))))
+          (push (list from stop) regions)
+          (goto-char (max stop (1+ (point)))))))
+    (cl-loop for (from stop) in (nreverse regions)
+             for start = (save-excursion (goto-char from) (skip-chars-forward " \t\n" stop) (point))
+             for end = (save-excursion (goto-char stop) (skip-chars-backward " \t\n" start) (point))
+             when (< start end) collect (list start end 'text))))
 
 (defun flashtex--line-col (pos)
   "The line and byte column of POS, as (LINE . COLUMN)."
@@ -994,22 +1076,25 @@ and closed within its paragraph."
              (flashtex--session-spans s))
     table))
 
+(defun flashtex--page-order (s guess)
+  "The pages of S, from GUESS on first."
+  (let ((count (flashtex--session-count s)))
+    (append (number-sequence (min guess (max 0 (1- count))) (1- count))
+            (number-sequence (1- (min guess count)) 0 -1))))
+
 (defun flashtex--excerpt (s lines from to guess display)
-  "Where S typeset the text from FROM to TO, as (PAGE . ROWS).
-FROM and TO are (LINE . COLUMN), both included, of a file whose spans
-LINES has (`flashtex--line-spans').  ROWS lists (PLACES . BASELINE): the
-places in the page's items of the glyphs typeset from the text, with the
-rules, paths, images and forms of its lines among them, and the baseline
-of the line of text they are set in, in points from the top of the page.
-A formula that is not DISPLAY and that TeX broke across lines has a row
-for each line; a DISPLAY formula has one row, without a baseline.  The
+  "Where S typeset the text from FROM to TO, as a list of (PAGE PLACES
+BASELINE).  FROM and TO are (LINE . COLUMN), both included, of a file
+whose spans LINES has (`flashtex--line-spans').  PLACES are the places in
+the page's items of the glyphs typeset from the text, with the rules,
+paths, images and forms of its lines among them, and BASELINE that of the
+line of text they are set in, in points from the top of the page.  A
+formula that is not DISPLAY and that TeX broke across lines has a part
+for each line; a DISPLAY formula has one part, without a baseline.  The
 pages from GUESS on are tried first."
-  (let* ((spans (cl-loop for line from (car from) to (car to) append (gethash line lines)))
-         (count (flashtex--session-count s))
-         (order (append (number-sequence (min guess (max 0 (1- count))) (1- count))
-                        (number-sequence (1- (min guess count)) 0 -1))))
+  (let ((spans (cl-loop for line from (car from) to (car to) append (gethash line lines))))
     (cl-loop
-     for page in order
+     for page in (flashtex--page-order s guess)
      for decoded = (flashtex--decoded s page)
      for glyphs = (and decoded
                        (cl-loop for span in spans
@@ -1025,19 +1110,48 @@ pages from GUESS on are tried first."
      when glyphs
      return
      (let ((glyphs (sort glyphs :key (lambda (g) (aref g 4)))))
-       (cons page
-             (mapcar (lambda (row)
-                       (flashtex--row (car decoded) (nth 1 decoded) spans row display))
-                     (if display (list glyphs) (flashtex--lines glyphs))))))))
+       (mapcar (lambda (row)
+                 (cons page (flashtex--row (car decoded) (nth 1 decoded) spans row display)))
+               (if display (list glyphs) (flashtex--lines glyphs)))))))
+
+(defun flashtex--block-excerpt (s lines first last guess)
+  "Where S typeset the lines FIRST to LAST of a file whose spans LINES
+has, as a list of (PAGE PLACES): the places of their glyphs, rules,
+paths, images and forms on the first page that has any, from GUESS on,
+and on the pages next to it that have any."
+  (let* ((spans (cl-loop for line from first to last append (gethash line lines)))
+         (places (lambda (page)
+                   (when-let* ((decoded (flashtex--decoded s page)))
+                     (let (places)
+                       (dolist (span spans)
+                         (dolist (g (gethash span (nth 2 decoded)))
+                           (push (aref g 4) places)))
+                       (dolist (d (nth 1 decoded))
+                         (when (memq (aref d 1) spans)
+                           (push (aref d 0) places)))
+                       (and places (list page (sort places #'<)))))))
+         (hit (and spans (cl-loop for page in (flashtex--page-order s guess)
+                                  thereis (funcall places page)))))
+    (when hit
+      (let ((parts (list hit)))
+        (cl-loop for page downfrom (1- (car hit)) to 0
+                 while (when-let* ((part (funcall places page))) (push part parts)))
+        (setq parts (nreverse parts))
+        (cl-loop for page from (1+ (car hit)) below (flashtex--session-count s)
+                 while (when-let* ((part (funcall places page))) (push part parts)))
+        (nreverse parts)))))
 
 (defun flashtex--lines (glyphs)
   "GLYPHS, in the order TeX set them, split where TeX broke the line.
-A glyph well below and left of the one before starts a new line."
+A glyph well below and left of the one before starts a new line, and one
+well above and right of it a new column."
   (let (lines line prev)
     (dolist (g glyphs)
       (when (and prev
-                 (> (aref g 1) (+ (aref prev 1) 8))
-                 (< (aref g 0) (- (aref prev 0) 30)))
+                 (let ((dx (- (aref g 0) (aref prev 0)))
+                       (dy (- (aref g 1) (aref prev 1))))
+                   (or (and (> dy 8) (< dx -30))
+                       (and (< dy -8) (> dx 30)))))
         (push (nreverse line) lines)
         (setq line nil))
       (push g line)
@@ -1045,7 +1159,7 @@ A glyph well below and left of the one before starts a new line."
     (nreverse (cons (nreverse line) lines))))
 
 (defun flashtex--row (all drawings spans glyphs display)
-  "The row of GLYPHS for `flashtex--excerpt', as (PLACES . BASELINE).
+  "The row of GLYPHS for `flashtex--excerpt', as (PLACES BASELINE).
 ALL and DRAWINGS are the page's glyphs and drawings, SPANS those of the
 text; the baseline is left out for a DISPLAY formula."
   (let* ((places (mapcar (lambda (g) (aref g 4)) glyphs))
@@ -1054,7 +1168,7 @@ text; the baseline is left out for a DISPLAY formula."
     (dolist (d drawings)
       (when (and (< lo (aref d 0) hi) (memq (aref d 1) spans))
         (push (aref d 0) places)))
-    (cons (sort places #'<) (and (not display) (flashtex--baseline all glyphs lo hi)))))
+    (list (sort places #'<) (and (not display) (flashtex--baseline all glyphs lo hi)))))
 
 (defun flashtex--baseline (all glyphs lo hi)
   "The baseline of the line GLYPHS are set in, from ALL the page's glyphs.
@@ -1090,39 +1204,55 @@ The scale follows the size of the buffer's text, `text-scale-mode' too."
         (flashtex--hex (face-foreground 'default nil t) "#000000")
         (flashtex--hex (face-background 'default nil t) "#ffffff")))
 
-(defun flashtex--preview-request (s ov excerpt style)
-  "Have the renderer of S draw the rows of EXCERPT for the overlay OV.
-STYLE is from `flashtex--preview-style'.  Nothing is drawn again that is
-shown already."
-  (pcase-let* ((`(,page . ,rows) excerpt)
-               (`(,scale ,fg ,bg) style)
-               (key (list (nth 2 (gethash page (flashtex--session-pages s))) rows style)))
+(defun flashtex--preview-request (s ov parts style)
+  "Have the renderer of S draw PARTS for the overlay OV.
+PARTS come from `flashtex--excerpt', set side by side, or from
+`flashtex--block-excerpt', stacked, as the kind of OV wants.  STYLE is
+from `flashtex--preview-style'.  Nothing is drawn again that is shown
+already."
+  (pcase-let* ((`(,scale ,fg ,bg) style)
+               (key (list (mapcar (lambda (part)
+                                    (nth 2 (gethash (car part) (flashtex--session-pages s))))
+                                  parts)
+                          parts style)))
     (unless (equal key (overlay-get ov 'flashtex-key))
       (let ((id (cl-incf (flashtex--session-render-id s))))
         (overlay-put ov 'flashtex-key key)
         (overlay-put ov 'flashtex-render id)
         (puthash id ov (flashtex--session-renders s))
-        (flashtex--write (flashtex--session-renderer s)
-                         (flashtex--message
-                          (list :render id :page page :scale scale :fg fg :bg bg
-                                :rows (vconcat
-                                       (mapcar (lambda (row)
-                                                 (list :items (vconcat (car row))
-                                                       :baseline (or (cdr row) :null)))
-                                               rows)))))))))
+        (flashtex--write
+         (flashtex--session-renderer s)
+         (flashtex--message
+          (list :render id :scale scale :fg fg :bg bg
+                :layout (if (memq (overlay-get ov 'flashtex-kind) '(inline display)) "row" "column")
+                :parts (vconcat
+                        (mapcar (pcase-lambda (`(,page ,places ,baseline))
+                                  (list :page page :items (vconcat places)
+                                        :baseline (or baseline :null)))
+                                parts)))))))))
+
+(defun flashtex--inside-p (ov pos)
+  "Whether POS is in the preview overlay OV.  The end of a paragraph or
+figure counts, so that point there shows its source."
+  (and (<= (overlay-start ov) pos)
+       (if (memq (overlay-get ov 'flashtex-kind) '(inline display))
+           (< pos (overlay-end ov))
+         (<= pos (overlay-end ov)))))
 
 (defun flashtex--preview-show (ov)
-  "Show the image of OV in place of its source, or after it while point is in it.
-The image of a displayed formula then goes on a line of its own."
+  "Show the image of OV in place of its source, or while point is in it,
+the source, followed by the image unless OV is a paragraph.  The image of
+a displayed formula or a figure then goes on a line of its own."
   (with-current-buffer (overlay-buffer ov)
     (let ((image (overlay-get ov 'flashtex-image))
-          (inside (and (<= (overlay-start ov) (point)) (< (point) (overlay-end ov)))))
+          (kind (overlay-get ov 'flashtex-kind))
+          (inside (flashtex--inside-p ov (point))))
       (when inside
-        (setq flashtex--preview-revealed ov))
+        (cl-pushnew ov flashtex--preview-revealed))
       (overlay-put ov 'display (unless inside image))
       (overlay-put ov 'after-string
-                   (and inside image
-                        (concat (if (overlay-get ov 'flashtex-display) "\n" " ")
+                   (and inside image (not (eq kind 'text))
+                        (concat (if (eq kind 'inline) " " "\n")
                                 (propertize " " 'display image)))))))
 
 (defun flashtex--renderer-receive (s output)
@@ -1158,8 +1288,43 @@ The image of a displayed formula then goes on a line of its own."
       (maphash (lambda (_ frame) (flashtex--write proc frame))
                (flashtex--session-resources s)))))
 
+(defun flashtex--preview-regions (beg end)
+  "The regions to preview of `flashtex-preview-kinds' that start between
+BEG and END, as (START END KIND)."
+  (let ((figures (and (or (memq 'figures flashtex-preview-kinds)
+                          (memq 'text flashtex-preview-kinds))
+                      (flashtex--figure-regions beg end))))
+    (let ((math (and (memq 'formulas flashtex-preview-kinds) (flashtex--math-regions beg end))))
+      (append math
+              (cl-loop for kind in '(references citations)
+                       when (memq kind flashtex-preview-kinds)
+                       append (cl-remove-if (lambda (r)
+                                              (cl-some (lambda (m) (and (<= (car m) (car r))
+                                                                        (<= (nth 1 r) (nth 1 m))))
+                                                       math))
+                                            (flashtex--command-regions kind beg end)))
+              (and (memq 'figures flashtex-preview-kinds) figures)
+              (and (memq 'text flashtex-preview-kinds) (flashtex--text-regions beg end figures))))))
+
+(defun flashtex--preview-excerpt (s lines start stop kind guess)
+  "Where S typeset the region from START to STOP of KIND, as the parts
+`flashtex--preview-request' takes.  A paragraph takes in the blank lines
+after it, which TeX reads as it breaks the paragraph into lines."
+  (if (memq kind '(inline display))
+      (flashtex--excerpt s lines (flashtex--line-col start) (flashtex--line-col (1- stop))
+                         guess (eq kind 'display))
+    (flashtex--block-excerpt s lines (line-number-at-pos start t)
+                             (save-excursion
+                               (goto-char stop)
+                               (if (eq kind 'text)
+                                   (progn (skip-chars-forward " \t\n")
+                                          (max (line-number-at-pos stop t)
+                                               (1- (line-number-at-pos nil t))))
+                                 (line-number-at-pos nil t)))
+                             guess)))
+
 (defun flashtex--preview-refresh (buffer)
-  "Bring the previews of the formulas BUFFER shows in its windows up to date."
+  "Bring the previews BUFFER shows in its windows up to date."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (setq flashtex--preview-timer nil)
@@ -1167,7 +1332,7 @@ The image of a displayed formula then goes on a line of its own."
                   (file buffer-file-name)
                   (lines (flashtex--line-spans s (file-truename file)))
                   (style (flashtex--preview-style))
-                  (guess 0))
+                  (guess (flashtex--session-page s)))
         (save-restriction
           (widen)
           (dolist (w (get-buffer-window-list buffer nil t))
@@ -1175,21 +1340,22 @@ The image of a displayed formula then goes on a line of its own."
                    (end (flashtex--paragraph-bound (window-end w t) t))
                    (old (cl-remove-if-not (lambda (ov) (overlay-get ov 'flashtex-preview))
                                           (overlays-in beg end))))
-              (pcase-dolist (`(,start ,stop ,display) (flashtex--math-regions beg end))
+              (pcase-dolist (`(,start ,stop ,kind) (flashtex--preview-regions beg end))
                 (let ((ov (or (cl-find-if (lambda (ov) (and (= (overlay-start ov) start)
-                                                            (= (overlay-end ov) stop)))
+                                                            (= (overlay-end ov) stop)
+                                                            (eq (overlay-get ov 'flashtex-kind) kind)))
                                           old)
                               (let ((ov (make-overlay start stop nil t nil)))
                                 (overlay-put ov 'flashtex-preview t)
+                                (overlay-put ov 'flashtex-kind kind)
+                                ;; Paragraphs and figures cover the formulas in them.
+                                (overlay-put ov 'priority (if (memq kind '(inline display)) 0 1))
                                 (overlay-put ov 'evaporate t)
                                 ov))))
                   (setq old (delq ov old))
-                  (overlay-put ov 'flashtex-display display)
-                  (when-let* ((excerpt (flashtex--excerpt s lines (flashtex--line-col start)
-                                                          (flashtex--line-col (1- stop))
-                                                          guess display)))
-                    (setq guess (car excerpt))
-                    (flashtex--preview-request s ov excerpt style))))
+                  (when-let* ((parts (flashtex--preview-excerpt s lines start stop kind guess)))
+                    (setq guess (caar parts))
+                    (flashtex--preview-request s ov parts style))))
               (mapc #'delete-overlay old))))))))
 
 (defun flashtex--preview-schedule (&rest _)
@@ -1212,22 +1378,43 @@ The image of a displayed formula then goes on a line of its own."
       (flashtex--preview-schedule))))
 
 (defun flashtex--preview-reveal ()
-  "Show the source of the formula point is in, and the image of the one it left."
-  (let ((ov (cl-find-if (lambda (ov) (overlay-get ov 'flashtex-preview)) (overlays-at (point))))
-        (old flashtex--preview-revealed))
-    (unless (eq ov old)
-      (setq flashtex--preview-revealed ov)
-      (when (and old (overlay-buffer old))
-        (flashtex--preview-show old))
-      (when ov
-        (flashtex--preview-show ov)))))
+  "Show the source of the previews point is in, and the images of those it left."
+  (let* ((pos (point))
+         (now (cl-remove-if-not (lambda (ov) (and (overlay-get ov 'flashtex-preview)
+                                                  (flashtex--inside-p ov pos)))
+                                (overlays-in (max (point-min) (1- pos)) (min (point-max) (1+ pos)))))
+         (old flashtex--preview-revealed))
+    (unless (and (cl-subsetp now old) (cl-subsetp old now))
+      (setq flashtex--preview-revealed now)
+      (dolist (ov (cl-union old now))
+        (when (overlay-buffer ov)
+          (flashtex--preview-show ov))))))
+
+(defun flashtex-preview-toggle (kind)
+  "Show KIND of `flashtex-preview-kinds' typeset in this buffer, or not.
+`text' shows the whole document.  This turns on `flashtex-preview-mode'
+if needed."
+  (interactive (list (intern (completing-read
+                              "Toggle preview of: "
+                              '("formulas" "figures" "references" "citations" "text")
+                              nil t))))
+  (setq-local flashtex-preview-kinds
+              (if (memq kind flashtex-preview-kinds)
+                  (remq kind flashtex-preview-kinds)
+                (cons kind flashtex-preview-kinds)))
+  (flashtex-preview-mode 1)
+  (message "FlashTeX: previewing %s"
+           (if flashtex-preview-kinds
+               (mapconcat #'symbol-name flashtex-preview-kinds ", ")
+             "nothing")))
 
 ;;;###autoload
 (define-minor-mode flashtex-preview-mode
-  "Show the formulas of the buffer as FlashTeX typesets them.
-While point is in a formula, its source shows, followed by its image.
-The images follow the edits as the viewer does, and the size of the
-buffer's text.  This turns on `flashtex-mode' if needed."
+  "Show the formulas of the buffer as FlashTeX typesets them, or what
+else `flashtex-preview-kinds' says.  While point is in a formula, its
+source shows, followed by its image; in a paragraph, its source.  The
+images follow the edits as the viewer does, and the size of the buffer's
+text.  This turns on `flashtex-mode' if needed."
   :lighter nil
   (save-restriction
     (widen)

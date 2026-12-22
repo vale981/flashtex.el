@@ -688,10 +688,11 @@ class DisplayList:
         """The content stream and resources drawing a PAGE or FORM body.
 
         With ``keep``, only the glyphs, rules, paths, images and forms whose
-        places in the item list (counted from 0) it holds are drawn.  None
-        when the stream uses something the translation does not draw (the
-        engine's INCOMPLETE flag, a font without a drawable program, an
-        included PDF) or a form that has not arrived yet.
+        places in the item list (counted from 0) it holds are drawn, and of
+        the glyphs only those of fonts it can draw.  None when the stream
+        uses something the translation does not draw (the engine's
+        INCOMPLETE flag, a font without a drawable program, an included PDF)
+        or a form that has not arrived yet.
         """
         _, flags, box, sections = parse_stream(body)
         if flags & 1:
@@ -729,6 +730,8 @@ class DisplayList:
                     continue
                 if fid != font or combined is None:
                     entry = self.fonts.get(fid)
+                    if entry is None and keep is not None:
+                        continue
                     if entry is None:
                         return None
                     fonts[fid] = entry[0]
@@ -1503,21 +1506,31 @@ class Viewer(Gtk.Application):
             self.view.go(msg)
 
 
+def blank(width, height):
+    """A white RGB pixmap of ``width`` by ``height`` pixels."""
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, width, height), False)
+    pix.clear_with(255)
+    return pix
+
+
 class Renderer:
     """``--render``: parts of pages as images, for the previews in Emacs's
     buffers, without a window.
 
-    It reads the viewer's input, and answers ``{"render": id, "page": i,
-    "rows": [{"items": [k, ...], "baseline": y}, ...], "scale": s, "fg": c,
-    "bg": c}`` with a line ``{"rendered": id, "png": data, "ascent": a}``:
-    the ink of the items of page ``i`` at places ``k`` of its item list, ``s``
-    pixels per point, in colour ``c`` on ``c``, as base64 PNG data.  The rows
-    are set side by side, their baselines ``y`` (points below the page's
-    top) on one line, as a formula that TeX broke across lines reads in one
-    line; ``a`` is the percentage of the image above that line.  A single
-    row may have no baseline, and the image then no ascent.
-    ``{"rendered": id, "error": text}`` when the display list cannot draw
-    them.
+    It reads the viewer's input, and answers ``{"render": id, "parts":
+    [{"page": i, "items": [k, ...], "baseline": y}, ...], "layout": l,
+    "scale": s, "fg": c, "bg": c}`` with a line ``{"rendered": id, "png":
+    data, "ascent": a}``: the ink of the items at places ``k`` of the item
+    list of page ``i``, ``s`` pixels per point, in colour ``c`` on ``c``, as
+    base64 PNG data.  In the layout ``"row"`` the parts are set side by
+    side, their baselines ``y`` (points below the page's top) on one line,
+    as a formula that TeX broke across lines reads in one line; ``a`` is the
+    percentage of the image above that line.  A single part may have no
+    baseline, and the image then no ascent.  In the layout ``"column"``
+    each part is cut into bands where its ink leaves a gap or goes back up,
+    as at a column break, and the bands are stacked, each where it stands
+    in its column.  ``{"rendered": id, "error": text}`` when the display
+    list cannot draw them.
     """
 
     def __init__(self):
@@ -1538,46 +1551,102 @@ class Renderer:
         elif kind == 0x46:
             self.dl.form(body)
 
-    def render(self, msg):
-        reply = {"rendered": msg["render"]}
-        scale, gap = msg["scale"], 3.0
-        parts = []  # (pixmap, points above the baseline)
-        for row in msg["rows"]:
-            page = self.dl.excerpt(msg["page"], set(row["items"]))
-            boxes = page and [pymupdf.Rect(r) for kind, r in page.get_bboxlog()
-                              if kind != "ignore-text"]
-            if not boxes:
-                reply["error"] = "the display list cannot draw this"
-                return reply
+    def ink(self, part):
+        """The page drawing only the items of ``part``, and the boxes of its
+        ink in the order they are drawn, or ``None``."""
+        page = self.dl.excerpt(part["page"], set(part["items"]))
+        boxes = page and [pymupdf.Rect(r) for kind, r in page.get_bboxlog()
+                          if kind != "ignore-text"]
+        return (page, boxes) if boxes else None
+
+    @staticmethod
+    def glyph_boxes(page):
+        """The boxes of what ``page`` draws, in the order it draws them, a
+        box for each glyph: those of the bbox log cover a text object
+        whole, across columns too."""
+        chars = {}
+        for span in page.get_texttrace():
+            chars.setdefault(span["seqno"], []).extend(
+                pymupdf.Rect(c[3]) for c in span["chars"])
+        boxes = []
+        for seqno, (kind, r) in enumerate(page.get_bboxlog()):
+            if kind in ("fill-text", "stroke-text"):
+                boxes.extend(b for b in chars.get(seqno, ()) if not b.is_empty)
+            elif kind != "ignore-text":
+                boxes.append(pymupdf.Rect(r))
+        return boxes
+
+    def row(self, parts, scale):
+        gap = 3.0
+        pieces = []  # (pixmap, points above the baseline)
+        for part in parts:
+            if not (drawn := self.ink(part)):
+                return None, None
+            page, boxes = drawn
             ink = boxes[0]
             for box in boxes[1:]:
                 ink |= box
             ink = pymupdf.Rect(ink.x0 - 1, ink.y0 - 1, ink.x1 + 1, ink.y1 + 1)
             pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=ink, alpha=False)
-            baseline = row.get("baseline")
-            parts.append((pix, None if baseline is None else baseline - ink.y0))
-        if len(parts) == 1:
-            pix, above = parts[0]
-            height = pix.height
+            baseline = part.get("baseline")
+            pieces.append((pix, None if baseline is None else baseline - ink.y0))
+        if len(pieces) == 1:
+            return pieces[0]
+        # Pixel rows above and below the common baseline.
+        above = max(round(a * scale) for _, a in pieces)
+        below = max(p.height - round(a * scale) for p, a in pieces)
+        pix = blank(sum(p.width for p, _ in pieces) + round(gap * scale) * (len(pieces) - 1),
+                    above + below)
+        x = 0
+        for part, a in pieces:
+            part.set_origin(x, above - round(a * scale))
+            pix.copy(part, part.irect)
+            x += part.width + round(gap * scale)
+        return pix, above / scale
+
+    def column(self, parts, scale):
+        gap, split = 4.0, 20.0
+        bands = []  # (pixels from the left, pixmap)
+        for part in parts:
+            if not (drawn := self.ink(part)):
+                return None
+            page, _ = drawn
+            rects = []
+            for box in self.glyph_boxes(page):
+                if rects and rects[-1].y0 - split < box.y1 and box.y0 < rects[-1].y1 + split:
+                    rects[-1] |= box
+                else:
+                    rects.append(box)
+            for r in rects:
+                left = min(o.x0 for o in rects if o.x0 < r.x1 and r.x0 < o.x1)
+                clip = pymupdf.Rect(r.x0 - 2, r.y0 - 3, r.x1 + 2, r.y1 + 3)
+                bands.append((round((r.x0 - left) * scale),
+                              page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip,
+                                              alpha=False)))
+        step = round(gap * scale)
+        pix = blank(max(x + p.width for x, p in bands),
+                    sum(p.height for _, p in bands) + step * (len(bands) - 1))
+        y = 0
+        for x, band in bands:
+            band.set_origin(x, y)
+            pix.copy(band, band.irect)
+            y += band.height + step
+        return pix
+
+    def render(self, msg):
+        reply = {"rendered": msg["render"]}
+        scale, above = msg["scale"], None
+        if msg.get("layout") == "column":
+            pix = self.column(msg["parts"], scale)
         else:
-            # Pixel rows above and below the common baseline.
-            above = max(round(a * scale) for _, a in parts)
-            below = max(p.height - round(a * scale) for p, a in parts)
-            height = above + below
-            pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(
-                0, 0, sum(p.width for p, _ in parts) + round(gap * scale) * (len(parts) - 1),
-                height), False)
-            pix.clear_with(255)
-            x = 0
-            for part, a in parts:
-                part.set_origin(x, above - round(a * scale))
-                pix.copy(part, part.irect)
-                x += part.width + round(gap * scale)
-            above /= scale
+            pix, above = self.row(msg["parts"], scale)
+        if pix is None:
+            reply["error"] = "the display list cannot draw this"
+            return reply
         pix.tint_with(rgb_int(color(msg.get("fg"), "black")), rgb_int(color(msg.get("bg"), "white")))
         reply["png"] = base64.b64encode(pix.tobytes("png")).decode("ascii")
         if above is not None:
-            reply["ascent"] = max(0, min(100, round(100 * above * scale / height)))
+            reply["ascent"] = max(0, min(100, round(100 * above * scale / pix.height)))
         return reply
 
     def run(self):

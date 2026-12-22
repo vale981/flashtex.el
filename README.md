@@ -141,7 +141,8 @@ viewer. Other files of the same document (`\include`d chapters with
 | `C-c C-v` (`flashtex-forward-search`) | Show the text at point in the viewer and highlight its line |
 | Ctrl+click in the viewer | Go to the source of the text clicked |
 | `M-x flashtex-viewer` | Open the viewer again after closing it |
-| `M-x flashtex-preview-mode` | Show the buffer's formulas typeset, in the buffer |
+| `M-x flashtex-preview-mode` | Show the buffer's formulas and figures typeset, in the buffer |
+| `M-x flashtex-preview-toggle` | Switch formulas, figures, references, citations or the whole document (`text`) on or off in the preview in the buffer |
 | `M-x flashtex-show-log` | Show the last compile's errors and warnings |
 | `M-x flashtex-resync` | Copy the project again, where Emacs cannot watch it for changes |
 
@@ -154,25 +155,43 @@ saved from another buffer, reach the preview by themselves; build products
 copy of the project and writes its own `.aux`, `.bbl` and `.log` files,
 those of the latest compile, to `(flashtex-output-directory)`.
 
-### Formulas in the buffer
+### The document in the buffer
 
-`flashtex-preview-mode` shows the formulas of the buffer as the engine
-typesets them: `$...$`, `\(...\)`, `\[...\]`, `$$...$$` and the
-environments `equation`, `align`, `gather`, `multline`, `flalign`,
-`alignat`, `eqnarray` and `displaymath`, starred or not. A formula shows
-its source while point is in it, with its image after it (below it for
-a displayed formula), and its image again once point leaves it. The
-images follow the edits as the viewer does: a formula is drawn again
-when the engine sends its page anew, in the colors of the default face
-and at the size of the default font, so `text-scale-adjust`, a font
-change and a theme change redraw them.
+`flashtex-preview-mode` shows parts of the buffer as the engine typesets
+them, in place of their source. `flashtex-preview-kinds` says which, and
+`M-x flashtex-preview-toggle` switches each on or off in a buffer:
+
+- `formulas`: `$...$`, `\(...\)`, `\[...\]`, `$$...$$` and the
+  environments `equation`, `align`, `gather`, `multline`, `flalign`,
+  `alignat`, `eqnarray` and `displaymath`, starred or not;
+- `figures`: the environments `figure`, `table`, `wrapfigure`,
+  `sidewaysfigure` and `sidewaystable`, starred or not;
+- `references`: `\ref`, `\eqref`, `\pageref`, `\autoref`, `\nameref`,
+  `\cref`, `\Cref`, `\vref` and `\Vref`;
+- `citations`: `\cite` and the commands whose names contain `cite`
+  (`\citep`, `\textcite`, `\parencite`, ...);
+- `text`: every other paragraph of the document's body, from blank line to
+  blank line, so that the whole document reads typeset.
+
+By default formulas and figures are shown. Each part shows its source
+while point is in it, and its image again once point leaves it. A
+formula, reference, citation or figure shows its image after its source
+meanwhile (below it, for a displayed formula or a figure), so the image
+follows the typing; a paragraph shows only its source, with the formulas
+in it still typeset except for the one point is in. The images follow the
+edits as the viewer does: a part is drawn again when the engine sends its
+page anew, in the colors of the default face and at the size of the
+default font, so `text-scale-adjust`, a font change and a theme change
+redraw them.
 
 The images come from the display list, not from a separate LaTeX run: a
-formula is drawn exactly as it is typeset in the document, with its
-number, its fonts and macros. `flashtex-viewer --render`, started for the
-first buffer that turns the mode on, draws them without a window. A
-formula on a page the display list cannot draw (one with a font it does
-not embed) keeps its source.
+part is drawn exactly as it is typeset in the document, with its number,
+fonts and macros, and a paragraph with its footnotes. `flashtex-viewer
+--render`, started for the first buffer that turns the mode on, draws them
+without a window. A paragraph that TeX broke across pages or columns is
+stacked into one image. Glyphs of fonts the display list does not embed
+(bitmap fonts) are left out of the images, and a part made of nothing else
+keeps its source.
 
 ### The viewer
 
@@ -228,7 +247,8 @@ leave out review comments in the preview only:
 
 | Option | Default | |
 |---|---|---|
-| `flashtex-preview-scale` | `1.0` | The size of the formulas in the buffer: at 1, 10pt text is as large as the default font |
+| `flashtex-preview-scale` | `1.0` | The size of the previews in the buffer: at 1, 10pt text is as large as the default font |
+| `flashtex-preview-kinds` | `(formulas figures)` | What the buffer shows typeset: any of `formulas`, `figures`, `references`, `citations` and `text` |
 | `flashtex-crop` | `off` | The viewer's crop when it opens: `off`, `margins` or `body` |
 | `flashtex-follow-edits` | `t` | Keep the text at point in view while typing |
 | `flashtex-tikz-externalize` | `nil` | Let `\tikzexternalize` run. It needs shell escape, which the preview does not allow, so by default TikZ pictures are typeset in place |
