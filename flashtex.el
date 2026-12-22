@@ -1057,7 +1057,9 @@ END text), split around the regions SKIP, which come in order."
           (goto-char (max stop (1+ (point)))))))
     (cl-loop for (from stop) in (nreverse regions)
              for start = (save-excursion (goto-char from) (skip-chars-forward " \t\n" stop) (point))
-             for end = (save-excursion (goto-char stop) (skip-chars-backward " \t\n" start) (point))
+             ;; The spaces after the last word stay, as typing goes on there.
+             for end = (save-excursion (goto-char stop) (skip-chars-backward " \t\n" start)
+                                       (skip-chars-forward " \t" (line-end-position)) (point))
              when (< start end) collect (list start end 'text))))
 
 (defun flashtex--line-col (pos)
@@ -1325,6 +1327,32 @@ after it, which TeX reads as it breaks the paragraph into lines."
                                  (line-number-at-pos nil t)))
                              guess)))
 
+(defun flashtex--preview-overlay (start stop kind old)
+  "The preview overlay of KIND from START to STOP: the one of OLD that
+covers just that, or a new one.  A new one shows the image of an overlay
+of OLD of its kind that it overlaps until its own arrives, so the
+preview does not blink while its text changes."
+  (or (cl-find-if (lambda (ov) (and (= (overlay-start ov) start)
+                                    (= (overlay-end ov) stop)
+                                    (eq (overlay-get ov 'flashtex-kind) kind)))
+                  old)
+      (let* ((block (not (memq kind '(inline display))))
+             ;; Text typed at the end of a paragraph or figure joins it.
+             (ov (make-overlay start stop nil t block))
+             (prev (cl-find-if (lambda (o) (and (eq (overlay-get o 'flashtex-kind) kind)
+                                                (< (overlay-start o) stop)
+                                                (< start (overlay-end o))))
+                               old)))
+        (overlay-put ov 'flashtex-preview t)
+        (overlay-put ov 'flashtex-kind kind)
+        ;; Paragraphs and figures cover the formulas in them.
+        (overlay-put ov 'priority (if block 1 0))
+        (overlay-put ov 'evaporate t)
+        (when-let* ((image (and prev (overlay-get prev 'flashtex-image))))
+          (overlay-put ov 'flashtex-image image)
+          (flashtex--preview-show ov))
+        ov)))
+
 (defun flashtex--preview-refresh (buffer)
   "Bring the previews BUFFER shows in its windows up to date."
   (when (buffer-live-p buffer)
@@ -1343,17 +1371,7 @@ after it, which TeX reads as it breaks the paragraph into lines."
                    (old (cl-remove-if-not (lambda (ov) (overlay-get ov 'flashtex-preview))
                                           (overlays-in beg end))))
               (pcase-dolist (`(,start ,stop ,kind) (flashtex--preview-regions beg end))
-                (let ((ov (or (cl-find-if (lambda (ov) (and (= (overlay-start ov) start)
-                                                            (= (overlay-end ov) stop)
-                                                            (eq (overlay-get ov 'flashtex-kind) kind)))
-                                          old)
-                              (let ((ov (make-overlay start stop nil t nil)))
-                                (overlay-put ov 'flashtex-preview t)
-                                (overlay-put ov 'flashtex-kind kind)
-                                ;; Paragraphs and figures cover the formulas in them.
-                                (overlay-put ov 'priority (if (memq kind '(inline display)) 0 1))
-                                (overlay-put ov 'evaporate t)
-                                ov))))
+                (let ((ov (flashtex--preview-overlay start stop kind old)))
                   (setq old (delq ov old))
                   (when-let* ((parts (flashtex--preview-excerpt s lines start stop kind guess)))
                     (setq guess (caar parts))
