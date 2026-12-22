@@ -24,7 +24,8 @@ The viewer writes ``{"page": i}`` to stdout when the user turns a page,
 ``{"shown": i, "ms": t}`` when it has drawn new content of page ``i`` in
 view, ``t`` milliseconds of drawing.
 
-Keys, colours and recolouring follow the user's ``zathurarc``.
+Keys, colours and recolouring follow the user's ``zathurarc`` and the
+viewer's own ``viewerrc`` (:func:`read_config`).
 """
 
 import bisect
@@ -81,6 +82,11 @@ DEFAULT_MAPS = {
     "s": "adjust_window width",
     "<C-r>": "recolor",
     "c": "crop",
+    "/": "focus_inputbar /",
+    "?": "focus_inputbar ?",
+    "n": "search forward",
+    "N": "search backward",
+    "<Esc>": "abort",
     "q": "quit",
 }
 
@@ -144,35 +150,45 @@ def event_key(keyval, state):
     return f"<{mods}{name}>"
 
 
-def read_zathurarc():
-    """The ``set`` options and key maps of the user's zathurarc."""
+def read_config():
+    """The ``set`` options and key maps of the user's zathurarc, then of the
+    viewer's own ``flashtex/viewerrc``, which takes precedence."""
     config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     options, maps = {}, {parse_key(k): v for k, v in DEFAULT_MAPS.items()}
-    try:
-        lines = (config / "zathura" / "zathurarc").read_text().splitlines()
-    except OSError:
-        return options, maps
-    for line in lines:
+    for path in (config / "zathura" / "zathurarc", config / "flashtex" / "viewerrc"):
         try:
-            words = shlex.split(line, comments=True)
-        except ValueError:
+            lines = path.read_text().splitlines()
+        except OSError:
             continue
-        if words and words[0] in ("map", "unmap") and len(words) > 1 and words[1].startswith("["):
-            if words[1] != "[normal]":
+        for line in lines:
+            try:
+                words = shlex.split(line, comments=True)
+            except ValueError:
                 continue
-            words.pop(1)
-        if len(words) >= 3 and words[0] == "set":
-            options[words[1]] = words[2]
-        elif len(words) >= 3 and words[0] == "map":
-            maps[parse_key(words[1])] = " ".join(words[2:])
-        elif len(words) == 2 and words[0] == "unmap":
-            maps.pop(parse_key(words[1]), None)
+            if words and words[0] in ("map", "unmap") and len(words) > 1 and words[1].startswith("["):
+                if words[1] != "[normal]":
+                    continue
+                words.pop(1)
+            if len(words) >= 3 and words[0] == "set":
+                options[words[1]] = words[2]
+            elif len(words) >= 3 and words[0] == "map":
+                maps[parse_key(words[1])] = " ".join(words[2:])
+            elif len(words) == 2 and words[0] == "unmap":
+                maps.pop(parse_key(words[1]), None)
     return options, maps
 
 
 def color(spec, fallback):
     rgba = Gdk.RGBA()
     return rgba if spec and rgba.parse(spec) else color(fallback, "black")
+
+
+def highlight(spec, fallback, alpha):
+    """A highlight colour: ``spec``'s, at opacity ``alpha`` unless it has its own."""
+    rgba = color(spec, fallback)
+    if rgba.alpha == 1:
+        rgba.alpha = alpha
+    return rgba
 
 
 def rgb_int(rgba):
@@ -802,8 +818,14 @@ class PageView(Gtk.Widget):
         self.scroll_x = 0.0
         self.mark = None
         self.mark_timer = 0
+        self.query = ""
+        self.search_forward = True
+        self.search_origin = 0
+        self.hits = {}  # page -> ((query, content), rectangles)
+        self.active = None  # (page, index) of the hit `n` and `N` go on from
+        self.notice = ""
 
-        options, self.maps = read_zathurarc()
+        options, self.maps = read_config()
         self.background = color(options.get("default-bg"), "#303030")
         self.light = color(options.get("recolor-lightcolor"), "#ffffff")
         self.dark = color(options.get("recolor-darkcolor"), "#000000")
@@ -812,7 +834,9 @@ class PageView(Gtk.Widget):
         self.zoom = 1.0
         self.scroll_step = float(options.get("scroll-step", 40))
         self.zoom_step = 1 + float(options.get("zoom-step", 10)) / 100
-        self.highlight = color(options.get("highlight-color"), "rgba(255, 255, 0, 0.35)")
+        alpha = float(options.get("highlight-transparency", 0.5))
+        self.highlight = highlight(options.get("highlight-color"), "rgba(255, 255, 0, 0.35)", alpha)
+        self.highlight_active = highlight(options.get("highlight-active-color"), "#00bc00", alpha)
         self.padding = float(options.get("page-padding", 1))
 
         keys = Gtk.EventControllerKey()
@@ -824,6 +848,19 @@ class PageView(Gtk.Widget):
         click = Gtk.GestureClick()
         click.connect("pressed", self.on_click)
         self.add_controller(click)
+
+        # zathura's input bar, for searches only.
+        self.incremental = options.get("incremental-search", "true") == "true"
+        self.prompt = Gtk.Label()
+        self.entry = Gtk.Entry(hexpand=True, has_frame=False)
+        self.entry.connect("changed", self.on_search_changed)
+        self.entry.connect("activate", self.on_search_activate)
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_search_key)
+        self.entry.add_controller(keys)
+        self.bar = Gtk.Box(visible=False)
+        self.bar.append(self.prompt)
+        self.bar.append(self.entry)
 
     def load(self, msg):
         """Show the PDF that ``msg`` names.
@@ -1028,15 +1065,16 @@ class PageView(Gtk.Widget):
             self.mark_timer = GLib.timeout_add(1500, self.unmark)
         self.update()
 
-    def reveal(self, page, rect):
-        """Scroll so that ``rect`` of ``page`` is in view, if it is not."""
+    def reveal(self, page, rect, report=False):
+        """Scroll so that ``rect`` of ``page`` is in view, if it is not; a
+        page turn is told to Emacs when ``report``."""
         scale, tops, _, width = self.geometry()
         w, h = self.get_width(), self.get_height()
         cx, cy = self.crop(page)[:2]
         y, top = self.top(), tops[page] + (rect[1] - cy) * scale
         bottom = tops[page] + (rect[3] - cy) * scale
         if top < y or bottom > y + h:
-            self.set_top((top + bottom - h) / 2)
+            self.set_top((top + bottom - h) / 2, report)
         left = (width - self.page_size(page)[0] * scale) / 2 + (rect[0] - cx) * scale
         right = left + (rect[2] - rect[0]) * scale
         if width > w and (left < self.scroll_x or right > self.scroll_x + w):
@@ -1064,7 +1102,8 @@ class PageView(Gtk.Widget):
 
     def update(self):
         crop = "" if self.crop_mode == "off" else f" · crop {self.crop_mode}"
-        self.window.set_title(f"{self.title} — {self.page + 1}/{self.pages}{crop}")
+        notice = self.notice and f" · {self.notice}"
+        self.window.set_title(f"{self.title} — {self.page + 1}/{self.pages}{crop}{notice}")
         self.queue_draw()
 
     def scale(self):
@@ -1113,12 +1152,17 @@ class PageView(Gtk.Widget):
                 snapshot.append_texture(texture[2], bounds)
             else:
                 snapshot.append_color(self.light if self.recolor else color("white", ""), bounds)
+            cx, cy = self.crop(page)[:2]
+
+            def box(rect):
+                x0, y0, x1, y1 = rect
+                return Graphene.Rect().init(x + (x0 - cx) * scale, y + (y0 - cy) * scale,
+                                            (x1 - x0) * scale, (y1 - y0) * scale)
+            for i, rect in enumerate(self.matches(page)):
+                snapshot.append_color(
+                    self.highlight_active if self.active == (page, i) else self.highlight, box(rect))
             if self.mark and self.mark[0] == page:
-                cx, cy = self.crop(page)[:2]
-                x0, y0, x1, y1 = self.mark[1]
-                snapshot.append_color(self.highlight,
-                                      Graphene.Rect().init(x + (x0 - cx) * scale, y + (y0 - cy) * scale,
-                                                           (x1 - x0) * scale, (y1 - y0) * scale))
+                snapshot.append_color(self.highlight, box(self.mark[1]))
         if any(self.needs_render(i) for i in self.near()):
             self.schedule_render()
 
@@ -1250,8 +1294,97 @@ class PageView(Gtk.Widget):
         elif name == "crop":
             modes = ("off", "margins", "body")
             self.set_crop(arg if arg in modes else modes[(modes.index(self.crop_mode) + 1) % 3])
+        elif name == "focus_inputbar" and arg[:1] in ("/", "?"):
+            self.open_search(arg)
+        elif name == "search" and self.query:
+            self.next_hit((arg != "backward") == self.search_forward)
+        elif name == "abort":
+            self.clear_search()
         elif name == "quit":
             self.window.close()
+
+    def open_search(self, prompt):
+        """Open the input bar for a search, forward for a ``prompt`` that
+        starts with ``/``, backward for ``?``; the rest is the initial text."""
+        self.search_forward = prompt[0] == "/"
+        self.search_origin = self.page
+        self.prompt.set_text(prompt[0])
+        self.bar.set_visible(True)
+        self.entry.set_text(prompt[1:])
+        self.entry.grab_focus()
+        self.entry.set_position(-1)
+
+    def close_search(self):
+        self.bar.set_visible(False)
+        self.grab_focus()
+
+    def on_search_changed(self, entry):
+        if self.incremental and self.bar.get_visible():
+            self.search(entry.get_text())
+
+    def on_search_activate(self, entry):
+        self.close_search()
+        if not self.incremental:
+            self.search(entry.get_text())
+
+    def on_search_key(self, _ctrl, keyval, _code, _state):
+        if keyval != Gdk.KEY_Escape:
+            return False
+        self.close_search()
+        self.clear_search()
+        return True
+
+    def search(self, query):
+        """Highlight the hits of ``query`` and make the first one from the
+        page the search started on active."""
+        self.query, self.active, self.notice = query, None, ""
+        self.hits.clear()
+        if query and self.pages:
+            self.next_hit(self.search_forward, self.search_origin)
+        self.update()
+
+    def clear_search(self):
+        self.query, self.active, self.notice = "", None, ""
+        self.hits.clear()
+        self.update()
+
+    def matches(self, page):
+        """The rectangles of the search's hits on ``page``, in points."""
+        found = self.source(page) if self.query else None
+        if not found:
+            return []
+        mupdf_page, digest = found
+        key = (self.query, digest or self.pdf_seq)
+        if self.hits.get(page, (None,))[0] != key:
+            self.hits[page] = (key, [tuple(r) for r in mupdf_page.search_for(self.query)])
+        return self.hits[page][1]
+
+    def next_hit(self, forward, start=None):
+        """Make the hit after the active one active (before it unless
+        ``forward``), or without one the first from page ``start`` (the
+        current page) on; the search wraps around the document."""
+        step = 1 if forward else -1
+        if self.active:
+            page, i = self.active
+            if 0 <= i + step < len(self.matches(page)):
+                return self.show_hit(page, i + step)
+            first = page + step
+        else:
+            first = self.page if start is None else start
+        for k in range(self.pages):
+            page = (first + step * k) % self.pages
+            hits = self.matches(page)
+            if hits:
+                return self.show_hit(page, 0 if forward else len(hits) - 1)
+        self.active = None
+        self.notice = f"pattern not found: {self.query}"
+        self.update()
+
+    def show_hit(self, page, i):
+        self.active = (page, i)
+        self.notice = ""
+        self.reveal(page, self.matches(page)[i], report=True)
+        self.update()
 
     def set_crop(self, mode):
         """Cut pages to ``mode``: "off", "margins" (the ink of all pages) or
@@ -1278,7 +1411,10 @@ class Viewer(Gtk.Application):
     def do_activate(self):
         window = Gtk.ApplicationWindow(application=self, default_width=700, default_height=950)
         self.view = PageView(window)
-        window.set_child(self.view)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(self.view)
+        box.append(self.view.bar)
+        window.set_child(box)
         window.present()
         self.view.grab_focus()
         self.input = bytearray()

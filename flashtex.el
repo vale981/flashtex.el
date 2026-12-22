@@ -31,8 +31,9 @@
 ;; pages an edit touches.  The host's page frames go on to the native viewer
 ;; (`flashtex-viewer'), which draws a re-typeset page from its display list
 ;; as soon as it arrives, without waiting for the compile's PDF.  The
-;; viewer takes its keys and colours from the user's zathurarc.  The
-;; frames' source spans give forward and inverse search.
+;; viewer takes its keys and colours from the user's zathurarc and its
+;; own ~/.config/flashtex/viewerrc, and searches the text with / and ?.
+;; The frames' source spans give forward and inverse search.
 ;;
 ;; The host writes the buffers it is sent to disk before compiling, so it
 ;; works on a private copy of the project directory, never on the original.

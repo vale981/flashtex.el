@@ -1,0 +1,143 @@
+diff --git a/crates/flashtex-engine/changes/displaylist.ch b/crates/flashtex-engine/changes/displaylist.ch
+index 16f185f..6dc0fd0 100644
+--- a/crates/flashtex-engine/changes/displaylist.ch
++++ b/crates/flashtex-engine/changes/displaylist.ch
+@@ -24,6 +24,10 @@
+ % * |dl_hyph_begin(ha)| and |dl_hyph_end| around |hyphenate|, which rebuilds
+ %   a word's nodes while the paragraph is broken: the new nodes get the
+ %   position of the word's first letter, not that of the paragraph's end.
++% * |dl_math_begin|, |dl_math_noad(q)| and |dl_math_end| around the first
++%   pass of |mlist_to_hlist|, which makes a formula's nodes once the whole
++%   formula has been read: the nodes made from noad |q| get |q|'s position,
++%   not that of the formula's end.
+ % * |dl_token_begin| and |dl_token_end| around the allocations that never
+ %   become part of a list TeX ships: the token |back_input| backs up, and the
+ %   condition stack's node, most of the allocations made outside the scanner
+@@ -144,6 +148,21 @@ begin dl_node(p); case type(p) of
+   dl_hyph_begin(ha); hyphenate; dl_hyph_end;
+ @z
+ 
++@x pdftex.web l.22418 - mlist_to_hlist: a noad's nodes keep the noad's position
++while q<>null do @<Process node-or-noad |q| as much as possible in preparation
++    for the second pass of |mlist_to_hlist|, then move to the next
++    item in the mlist@>;
++@y
++dl_math_begin;
++while q<>null do
++  begin dl_math_noad(q);
++  @<Process node-or-noad |q| as much as possible in preparation
++    for the second pass of |mlist_to_hlist|, then move to the next
++    item in the mlist@>;
++  end;
++dl_math_end;
++@z
++
+ @x pdftex.web l.40320 - new sections at the end of part 54
+ @* \[55] Index.
+ @y
+@@ -157,6 +176,9 @@ procedure dl_copy(@!r,@!p:pointer); external;
+ procedure dl_node(@!p:pointer); external;
+ procedure dl_hyph_begin(@!p:pointer); external;
+ procedure dl_hyph_end; external;
++procedure dl_math_begin; external;
++procedure dl_math_noad(@!q:pointer); external;
++procedure dl_math_end; external;
+ procedure dl_token_begin; external;
+ procedure dl_list_token_begin; external;
+ procedure dl_token_end; external;
+diff --git a/crates/flashtex-engine/src/displaylist/mod.rs b/crates/flashtex-engine/src/displaylist/mod.rs
+index 244c460..e4ec2b0 100644
+--- a/crates/flashtex-engine/src/displaylist/mod.rs
++++ b/crates/flashtex-engine/src/displaylist/mod.rs
+@@ -1303,6 +1303,8 @@ fn forget_engine_state() {
+     });
+     forget_file_cache();
+     HYPH_ON.store(false, Ordering::Relaxed);
++    MATH_ON.store(false, Ordering::Relaxed);
++    MATH_SAVED.with(|v| v.borrow_mut().clear());
+     ALLOC.store(NODE, Ordering::Relaxed);
+ }
+ 
+@@ -1337,6 +1339,15 @@ const LIST_TOKEN: u8 = 2;
+ /// While `hyphenate` rebuilds a word: HYPH_ON, and the word's place.
+ static HYPH_ON: AtomicBool = AtomicBool::new(false);
+ static HYPH_LOC: AtomicU64 = AtomicU64::new(0);
++/// While `mlist_to_hlist` converts a noad: MATH_ON, and the noad's place.
++/// A formula's nodes are made once the whole formula has been read; they
++/// take the place of the noad they come from, not that of the formula's end.
++static MATH_ON: AtomicBool = AtomicBool::new(false);
++static MATH_LOC: AtomicU64 = AtomicU64::new(0);
++thread_local! {
++    /// The MATH_LOC of each `mlist_to_hlist` that a nested one interrupted.
++    static MATH_SAVED: RefCell<Vec<Loc>> = const { RefCell::new(Vec::new()) };
++}
+ 
+ impl Globals {
+     /// The side table's entry for `mem` location `p` (0 outside it).
+@@ -1412,6 +1423,8 @@ impl Globals {
+             // Material the output routine makes (running heads, the page's
+             // own boxes) has no place in the source.
+             0
++        } else if MATH_ON.load(Ordering::Relaxed) && MATH_LOC.load(Ordering::Relaxed) != 0 {
++            MATH_LOC.load(Ordering::Relaxed)
+         } else {
+             self.dl_here()
+         };
+@@ -1526,6 +1539,35 @@ impl Globals {
+         }
+     }
+ 
++    /// `dl_math_begin`: `mlist_to_hlist` starts its first pass, which may
++    /// run inside another's (a sub-formula, a script).
++    pub fn dl_math_begin(&mut self) {
++        if enabled() {
++            let outer = MATH_LOC.load(Ordering::Relaxed);
++            MATH_SAVED.with(|v| v.borrow_mut().push(outer));
++            MATH_ON.store(true, Ordering::Relaxed);
++        }
++    }
++
++    /// `dl_math_noad(q)`: the first pass is about to convert noad `q`.
++    #[inline(always)]
++    pub fn dl_math_noad(&mut self, q: i32) {
++        if enabled() {
++            MATH_LOC.store(self.side_get(q), Ordering::Relaxed);
++        }
++    }
++
++    pub fn dl_math_end(&mut self) {
++        if enabled() {
++            let (outer, more) = MATH_SAVED.with(|v| {
++                let mut v = v.borrow_mut();
++                (v.pop().unwrap_or(0), !v.is_empty())
++            });
++            MATH_LOC.store(outer, Ordering::Relaxed);
++            MATH_ON.store(more, Ordering::Relaxed);
++        }
++    }
++
+     /// `dl_node(p)`: the traversal is about to output node `p`.
+     #[inline(always)]
+     pub fn dl_node(&mut self, p: i32) {
+diff --git a/crates/flashtex-engine/src/generated/body_6.rs b/crates/flashtex-engine/src/generated/body_6.rs
+index 059586c..2a70e34 100644
+--- a/crates/flashtex-engine/src/generated/body_6.rs
++++ b/crates/flashtex-engine/src/generated/body_6.rs
+@@ -96,7 +96,9 @@ impl Globals {
+             self.cur_mu = self.x_over_n(self.font_info[crate::ix::U(((6i32).wrapping_add(self.param_base[crate::ix::U((__av_eqtb[crate::ix::U((((27695i32).wrapping_add(self.cur_size)) - 1) as usize)].hh().rh()) as usize)])) as usize)].int(), 18i32);
+         }
+         // §902
++        self.dl_math_begin();
+         while (q != null) {
++            self.dl_math_noad(q);
+             // §903
+             {
+                 // goto labels: reswitch, L82, L80, L81
+@@ -393,6 +395,7 @@ impl Globals {
+                 }
+             }
+         }
++        self.dl_math_end();
+         // §905
+         if (r_type == bin_noad) {
+             __av_mem[crate::ix::U((r) as usize)].set_hh_b0(ord_noad);

@@ -150,12 +150,31 @@ some. The viewer's title shows the compile status.
 ### The viewer
 
 The viewer scrolls continuously through the document and takes its keys,
-colors and recoloring from `~/.config/zathura/zathurarc`: zathura's
-default keys, the `map` and `unmap` lines, and the options `default-bg`,
+colors and recoloring from `~/.config/zathura/zathurarc`, then from its own
+`~/.config/flashtex/viewerrc`, whose settings take precedence. Both files
+use zathurarc's syntax; the viewer reads zathura's default keys, the `map`
+and `unmap` lines (of normal mode), and the options `default-bg`,
 `recolor`, `recolor-lightcolor`, `recolor-darkcolor`, `highlight-color`,
-`adjust-open`, `page-padding`, `scroll-step` and `zoom-step`. It understands
-the shortcut functions `navigate`, `goto`, `scroll`, `zoom`,
-`adjust_window`, `recolor` and `quit`.
+`highlight-active-color`, `highlight-transparency`, `incremental-search`,
+`adjust-open`, `page-padding`, `scroll-step` and `zoom-step`. It
+understands the shortcut functions `navigate`, `goto`, `scroll`, `zoom`,
+`adjust_window`, `recolor`, `focus_inputbar` (for `/` and `?` only),
+`search`, `abort` and `quit`. For example, to keep zathura's settings but
+give the preview other colors and keys:
+
+```
+# ~/.config/flashtex/viewerrc
+set recolor true
+set highlight-active-color "#ff8800"
+map <C-s> focus_inputbar /
+unmap c
+```
+
+`/` and `?` search the document forward and backward, as in zathura:
+the hits are highlighted as you type (unless `incremental-search` is
+`false`), `Return` closes the input bar, `n` and `N` go to the next and
+previous hit, and `Esc` clears the highlights. The search ignores case and
+wraps around the document.
 
 `c` cycles the crop: none, the ink of all pages (`margins`), or the text
 block alone (`body`), without running heads, page numbers and margin notes.
@@ -200,6 +219,16 @@ only stable in recent Rust releases (`isolate_lowest_one`) with the
 equivalent `x & x.wrapping_neg()`, so distribution Rust packages can build
 the engine.
 
+`patches/flashtex-math-sources.patch` gives the glyphs of a formula the
+source position of the symbol they were made from. The engine records,
+for every node it allocates, where it is reading; a formula's glyphs are
+only made once the whole formula has been read, so all of them pointed to
+its end (`$`, `\]`, `\end{equation}`): Ctrl+click on a symbol went to the
+formula's last line, and forward search from the other lines of a
+multi-line equation found nothing. The patch has the nodes made from each
+noad take the position of that noad, as words that the hyphenator rebuilds
+take their first letter's. It changes no output.
+
 `patches/flashtex-convergence.patch` lets more edits converge: the engine
 stops once its state matches the previous run's, instead of re-typesetting
 the rest of the document.
@@ -228,6 +257,11 @@ the rest of the document.
 
 - pdfLaTeX only. FlashTeX's XeTeX host is not packaged here.
 - Shell escape is off in the preview.
+- amsmath's `align`, `gather`, `multline` and their kin read their body as
+  a macro argument before typesetting it, so their glyphs point to the
+  line of `\end{align}`, as with SyncTeX. Math typed directly in the file
+  (`$...$`, `\[...\]`, `equation`) maps symbol by symbol; the argument of
+  a macro such as `\frac{a}{b}` maps to the end of the macro call.
 - Some documents still fail to converge on some edits: an edit then
   re-typesets every later page. The edited page still arrives first.
 - Linux only so far.
