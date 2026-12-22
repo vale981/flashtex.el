@@ -892,9 +892,17 @@ class PageView(Gtk.Widget):
         keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", self.on_search_key)
         self.entry.add_controller(keys)
-        self.bar = Gtk.Box(visible=False)
+        self.bar = Gtk.Box(visible=False, valign=Gtk.Align.END, css_classes=["inputbar"])
         self.bar.append(self.prompt)
         self.bar.append(self.entry)
+        css = Gtk.CssProvider()
+        css.load_from_string(
+            ".inputbar { background: %s; color: %s; padding: 2px 6px; }"
+            ".inputbar entry { background: none; color: inherit; min-height: 0; }"
+            % (color(options.get("inputbar-bg"), "#131313").to_string(),
+               color(options.get("inputbar-fg"), "#9fbc00").to_string()))
+        Gtk.StyleContext.add_provider_for_display(self.get_display(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
     def load(self, msg):
         """Show the PDF that ``msg`` names.
@@ -1230,7 +1238,8 @@ class PageView(Gtk.Widget):
         order = sorted(visible, key=lambda i: abs(i - self.page)) + [
             i for i in (visible.start - 1, visible.stop) if self.has_page(i)]
         page = next((i for i in order if self.needs_render(i)), None)
-        if page is None:
+        # Before the first size allocation, the next snapshot renders.
+        if page is None or self.get_width() <= 0:
             self.render_pending = False
             return False
         found = self.source(page)
@@ -1445,10 +1454,9 @@ class Viewer(Gtk.Application):
     def do_activate(self):
         window = Gtk.ApplicationWindow(application=self, default_width=700, default_height=950)
         self.view = PageView(window)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        box.append(self.view)
-        box.append(self.view.bar)
-        window.set_child(box)
+        overlay = Gtk.Overlay(child=self.view)
+        overlay.add_overlay(self.view.bar)
+        window.set_child(overlay)
         window.present()
         self.view.grab_focus()
         self.input = bytearray()

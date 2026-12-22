@@ -182,7 +182,8 @@ colors and recoloring from `~/.config/zathura/zathurarc`, then from its own
 use zathurarc's syntax; the viewer reads zathura's default keys, the `map`
 and `unmap` lines (of normal mode), and the options `default-bg`,
 `recolor`, `recolor-lightcolor`, `recolor-darkcolor`, `highlight-color`,
-`highlight-active-color`, `highlight-transparency`, `incremental-search`,
+`highlight-active-color`, `highlight-transparency`, `inputbar-bg`,
+`inputbar-fg`, `incremental-search`,
 `adjust-open`, `page-padding`, `scroll-step` and `zoom-step`. It
 understands the shortcut functions `navigate`, `goto`, `scroll`, `zoom`,
 `adjust_window`, `recolor`, `focus_inputbar` (for `/` and `?` only),
