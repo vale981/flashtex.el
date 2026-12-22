@@ -310,6 +310,16 @@ the rest of the document.
   which FlashTeX's own tests require. That is why this part is not
   upstream.
 
+## Recording demos
+
+`emacs -Q -l demo/demo.el` opens a copy of `demo/demo.tex` with a live
+preview, and `M-x flashtex-demo` plays a scene for a screen recorder:
+typing, forward search, formulas, figures, the whole document,
+references and citations, and text scaling. Each scene starts from the
+demo document, names itself in the header line and types through the
+command loop as a person would. The viewer's own keys (search, Ctrl+click)
+are not scripted.
+
 ## Limitations
 
 - pdfLaTeX only. FlashTeX's XeTeX host is not packaged here.

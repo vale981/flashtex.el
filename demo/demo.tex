@@ -1,0 +1,47 @@
+\documentclass{article}
+\usepackage{amsmath}
+\begin{document}
+
+\section{Waves on a string}\label{sec:waves}
+
+A string of length $L$ under tension $T$ with mass density $\mu$
+carries waves at the speed $c = \sqrt{T/\mu}$. Its displacement $u(x,t)$
+obeys the wave equation, which Knuth would typeset with
+care~\cite{knuth}:
+\begin{equation}\label{eq:wave}
+  \frac{\partial^2 u}{\partial t^2} = c^2 \frac{\partial^2 u}{\partial x^2}.
+\end{equation}
+
+Fixing both ends selects the standing waves
+$u_n(x,t) = \sin(k_n x)\cos(\omega_n t)$ with $k_n = n\pi/L$ and
+$\omega_n = c k_n$, drawn in Figure~\ref{fig:modes}.
+
+\begin{figure}[h]
+  \centering
+  \setlength{\unitlength}{1cm}
+  \begin{picture}(6,2)
+    \put(0,1){\line(1,0){6}}
+    \qbezier(0,1)(1.5,2.6)(3,1)
+    \qbezier(3,1)(4.5,-0.6)(6,1)
+    \put(0,1){\circle*{0.12}}
+    \put(6,1){\circle*{0.12}}
+  \end{picture}
+  \caption{The mode $n = 2$ of a string fixed at both ends.}\label{fig:modes}
+\end{figure}
+
+\section{Energy}
+
+The energy of a mode follows from \eqref{eq:wave}: summed over the
+string, kinetic and potential energy trade places twice a period, and
+\[
+  E_n = \frac{1}{4} \mu L \omega_n^2 .
+\]
+Section~\ref{sec:waves} has the modes themselves.
+
+\begin{thebibliography}{9}
+\bibitem{knuth} D.~E. Knuth, \emph{The \TeX book}, Addison-Wesley, 1984.
+\bibitem{lamport} L.~Lamport, \emph{\LaTeX: A Document Preparation
+  System}, Addison-Wesley, 1994.
+\end{thebibliography}
+
+\end{document}
